@@ -1,6 +1,8 @@
 # Edit engine
 
-Small optional building blocks for programs written by the host agent. The Rust crate uses only the standard library. The server is a separate crate and can serve a preview produced by any renderer.
+The engine crate is small and uses only the standard library. Films use its frame clock and motion curves. Drawing, sound and encoding live in the film CLI. The server is a separate crate and can serve a preview produced by any renderer.
+
+**The clip track is experimental.** `sequence.rs` and `ffmpeg.rs` are tested, but the film CLI does not use them yet. Their `Clip` and `Track` are different from the types used in films, which live in [plan.rs](../../cli/src/plan.rs).
 
 ## Source map
 
@@ -8,10 +10,10 @@ Parts of this engine are adapted from the pinned [Bloodshot source](https://gith
 
 | Local code | Upstream reference | Adaptation |
 |---|---|---|
-| [clock.rs](../../engine/src/clock.rs) | [Composition rate](../references/editors/bloodshot/src/stage/comp/rate.blood), [time](../references/editors/bloodshot/src/core/time.blood), [chunk partitioning](../references/editors/bloodshot/src/host/commands/cli_parse.blood) | Rust u128 intermediates, exact fractional rates, direct frame-to-sample calculation, nonempty chunks on a selectable picture group size |
-| [motion.rs](../../engine/src/motion.rs) | [Time envelopes](../references/editors/bloodshot/src/core/time_envelopes.blood), [ease curves](../references/editors/bloodshot/src/core/ease.blood) | Clamped ramps, quintic easing, flashes and cubic Bézier values in double precision. No derivative or spring API |
-| [sequence.rs](../../engine/src/sequence.rs) | [Clip and sequence model](../references/editors/bloodshot/src/edit/sequence.blood), [splice](../references/editors/bloodshot/src/edit/ops.blood) | Immutable single tracks with half-open source windows, fractional and reverse lookup, interval replacement and gap handling. A shared track can drive linked picture and sound |
-| [ffmpeg.rs](../../engine/src/ffmpeg.rs) | Local implementation | Generate one FFmpeg filter graph from continuous forward clips at 1× speed with compatible video and audio streams |
+| [clock.rs](../../engine/src/clock.rs) | [Composition rate](https://github.com/anomalyco/bloodshot/blob/90a73d97b0d8b68fbaaad3f6b4293508bf2f9ea1/src/stage/comp/rate.blood), [time](https://github.com/anomalyco/bloodshot/blob/90a73d97b0d8b68fbaaad3f6b4293508bf2f9ea1/src/core/time.blood), [chunk partitioning](https://github.com/anomalyco/bloodshot/blob/90a73d97b0d8b68fbaaad3f6b4293508bf2f9ea1/src/host/commands/cli_parse.blood) | Rust u128 intermediates, exact fractional rates, direct frame-to-sample calculation, nonempty chunks on a selectable picture group size |
+| [motion.rs](../../engine/src/motion.rs) | [Time envelopes](https://github.com/anomalyco/bloodshot/blob/90a73d97b0d8b68fbaaad3f6b4293508bf2f9ea1/src/core/time_envelopes.blood), [ease curves](https://github.com/anomalyco/bloodshot/blob/90a73d97b0d8b68fbaaad3f6b4293508bf2f9ea1/src/core/ease.blood) | Clamped ramps, quintic easing, flashes and cubic Bézier values in double precision. No derivative or spring API |
+| [sequence.rs](../../engine/src/sequence.rs) (experimental) | [Clip and sequence model](https://github.com/anomalyco/bloodshot/blob/90a73d97b0d8b68fbaaad3f6b4293508bf2f9ea1/src/edit/sequence.blood), [splice](https://github.com/anomalyco/bloodshot/blob/90a73d97b0d8b68fbaaad3f6b4293508bf2f9ea1/src/edit/ops.blood) | Immutable single tracks with half-open source windows, fractional and reverse lookup, interval replacement and gap handling. A shared track can drive linked picture and sound |
+| [ffmpeg.rs](../../engine/src/ffmpeg.rs) (experimental) | Local implementation | Generate one FFmpeg filter graph from continuous forward clips at 1× speed with compatible video and audio streams |
 | [Compiler](../../cli/src/compile.rs) | Local implementation | Compile trusted Rust compositions and discover imported sources |
 | [Stage](../../cli/src/stage.rs) | Local implementation | Draw on Cairo surfaces with FreeType fonts, SVG images and FFmpeg footage |
 | [Rendering](../../cli/src/render.rs) | Local implementation | Stream raw BGRA pixels to FFmpeg and verify the output before publication |
@@ -26,4 +28,6 @@ Use `npm ci` and `npm start` to run the playback monitor. The full test suite us
 
 ## Example assets
 
-Umbra includes EB Garamond Regular from the [pinned HyperFrames font collection](https://github.com/heygen-com/hyperframes/tree/e3234d152f73953a1b285dc2ac931201b53ca0e0/skills/hyperframes/assets/frame-presets/code-editorial/fonts). Its [SIL Open Font License](../../films/umbra/assets/fonts/OFL-eb-garamond.txt) travels with the font.
+Totality uses an excerpt of a NASA eclipse recording. Its [source note](../../films/totality/assets/footage/SOURCE.md) gives the credit, terms and conversion command.
+
+Both example films include EB Garamond Regular from the [pinned HyperFrames font collection](https://github.com/heygen-com/hyperframes/tree/e3234d152f73953a1b285dc2ac931201b53ca0e0/skills/hyperframes/assets/frame-presets/code-editorial/fonts). Its [SIL Open Font License](../../films/umbra/assets/fonts/OFL-eb-garamond.txt) travels with the font.

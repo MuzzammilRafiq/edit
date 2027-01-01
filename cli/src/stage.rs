@@ -275,7 +275,7 @@ impl<'a> Stage<'a> {
         let clip_seconds = scene
             .clip
             .as_ref()
-            .map(|c| secs(c.sound.from as f64 + frame as f64 * c.speed));
+            .map(|c| secs(c.from as f64 + frame as f64 * c.speed));
         let f = Frame {
             ctx,
             width,
@@ -292,7 +292,7 @@ impl<'a> Stage<'a> {
         if let Some(c) = &scene.clip
             && c.visible
         {
-            f.draw_fit(&f.video(&c.sound.asset, clip_seconds.unwrap())?, &c.fit, 1.)?;
+            f.draw_fit(&f.video(&c.asset, clip_seconds.unwrap())?, &c.fit, 1.)?;
         }
         if let Some(draw) = scene.draw {
             draw(&f)?;

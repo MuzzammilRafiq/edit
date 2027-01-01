@@ -86,8 +86,8 @@ fn run(
     }
     if mode == "export" {
         build.step("verify");
-        if let Some(warning) = build.review()?["warning"].as_str() {
-            ensure!(!options.require_reviewed, "{warning}");
+        if let Some(warning) = build.latest_preview()?["warning"].as_str() {
+            ensure!(!options.require_previewed, "{warning}");
             eprintln!("Warning: {warning}");
         }
     }

@@ -160,16 +160,18 @@ impl Build {
         }
     }
 
-    pub fn review(&self) -> Result<Value> {
+    /// Compare the current inputs with the latest published preview. This cannot
+    /// tell whether anyone watched it.
+    pub fn latest_preview(&self) -> Result<Value> {
         let latest = read(&self.dir.join("latest-preview.json"))?;
         let matches =
             !latest["fingerprint"].is_null() && latest["fingerprint"] == self.report["fingerprint"];
         let mut result = json!({
-            "reviewedFingerprint": latest["fingerprint"],
-            "reviewedSequence": latest["sequence"],
-            "reviewedRange": latest["range"],
-            "reviewedFullFilm": latest["fullFilm"]==true,
-            "matchesReviewedPreview": matches,
+            "fingerprint": latest["fingerprint"],
+            "sequence": latest["sequence"],
+            "range": latest["range"],
+            "fullFilm": latest["fullFilm"] == true,
+            "matchesInputs": matches,
         });
         if latest["fingerprint"].is_null() {
             result["warning"] = json!("No published preview for this film");
@@ -217,7 +219,7 @@ impl Build {
             return Ok(());
         }
         self.report["timestamp"] = json!(chrono::Utc::now().to_rfc3339());
-        self.report["review"] = self.review()?;
+        self.report["latestPreview"] = self.latest_preview()?;
         write(&path, &self.report)
     }
 

@@ -86,7 +86,6 @@ pub fn probe(path: &Path) -> Result<Value> {
         "pixelFormat": null,
         "rotation": 0,
         "audio": null,
-        "browserPlayable": font,
         "warnings": [],
     });
     if font {
@@ -108,10 +107,6 @@ pub fn probe(path: &Path) -> Result<Value> {
         });
         result["duration"] = json!(dur);
         result["kind"] = json!("audio");
-        result["browserPlayable"] = json!(matches!(
-            ext,
-            "mp3" | "wav" | "m4a" | "aac" | "ogg" | "flac" | "opus"
-        ));
     }
     if let Some(v) = video {
         let rot = v["side_data_list"]
@@ -135,16 +130,7 @@ pub fn probe(path: &Path) -> Result<Value> {
         result["duration"] = json!(dur);
         result["rate"] = json!(fps);
         result["frames"] = json!(dur.zip(fps).map(|(s, r)| frames(s, r)));
-        let playable = matches!(ext, "mp4" | "m4v" | "webm" | "mov")
-            && matches!(
-                v["codec_name"].as_str(),
-                Some("h264" | "vp8" | "vp9" | "av1" | "hevc")
-            );
-        result["browserPlayable"] = json!(playable);
         let mut warnings = Vec::new();
-        if !playable {
-            warnings.push("Source may need transcoding for direct browser playback");
-        }
         if let (Some([n, d]), Some([a, b])) = (avg, nominal) {
             let (x, y) = (n as f64 / d as f64, a as f64 / b as f64);
             if (x - y).abs() > 0.02 * x.max(y) {
@@ -155,7 +141,6 @@ pub fn probe(path: &Path) -> Result<Value> {
     }
     if matches!(ext, "jpg" | "jpeg" | "png" | "webp" | "svg" | "gif") && duration.is_none() {
         result["kind"] = json!("image");
-        result["browserPlayable"] = json!(true);
         result["warnings"] = json!([]);
         for key in ["duration", "rate", "frames"] {
             result[key] = Value::Null;
@@ -306,18 +291,18 @@ pub fn load(plan: &Plan, location: &mut Value) -> Result<Assets> {
                 let fps = plan.rate[0] as f64 / plan.rate[1] as f64;
                 for scene in &plan.scenes {
                     if let Some(c) = &scene.clip
-                        && &c.sound.asset == id
+                        && &c.asset == id
                     {
                         location["scene"] = json!(scene.id);
-                        let last = c.sound.from as f64 + (scene.frames - 1) as f64 * c.speed;
+                        let last = c.from as f64 + (scene.frames - 1) as f64 * c.speed;
                         ensure!(
                             last / fps < dur,
                             "Scene {} exceeding video duration {dur}s, max frames from offset is {}",
                             scene.id,
-                            ((dur * fps - c.sound.from as f64) / c.speed).ceil().max(0.)
+                            ((dur * fps - c.from as f64) / c.speed).ceil().max(0.)
                         );
                         if !c.muted && assets.audio.contains(id) {
-                            let end = (c.sound.from as f64 + scene.frames as f64 * c.speed) / fps;
+                            let end = (c.from as f64 + scene.frames as f64 * c.speed) / fps;
                             // Permit sub-millisecond container timestamp rounding.
                             ensure!(
                                 end <= dur + 0.001,
@@ -334,7 +319,7 @@ pub fn load(plan: &Plan, location: &mut Value) -> Result<Assets> {
     for id in plan
         .soundtrack
         .iter()
-        .chain(plan.audio.iter().map(|t| &t.sound.asset))
+        .chain(plan.audio.iter().map(|t| &t.asset))
     {
         *location = json!({"asset":id});
         ensure!(assets.audio.contains(id), "No audio stream for {id}");
@@ -352,8 +337,8 @@ mod tests {
         fs::create_dir(&root)?;
         fs::create_dir(root.join("assets"))?;
         fs::write(root.join("film.rs"), "private")?;
-        std::os::unix::fs::symlink("../film.rs", root.join("assets/escape.ts"))?;
-        for file in ["missing.png", "../film.rs", "escape.ts"] {
+        std::os::unix::fs::symlink("../film.rs", root.join("assets/escape.rs"))?;
+        for file in ["missing.png", "../film.rs", "escape.rs"] {
             assert!(resolve(&root, file).is_err(), "{file}");
         }
         fs::remove_dir_all(root)?;

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 pub struct Options {
     pub selection: String,
     pub out: Option<PathBuf>,
-    pub require_reviewed: bool,
+    pub require_previewed: bool,
 }
 
 impl Options {
@@ -15,8 +15,8 @@ impl Options {
     pub fn parse(mode: &str, args: Vec<String>) -> Result<Self> {
         let mut opt = Self::default();
         for arg in args {
-            if mode == "export" && arg == "--require-reviewed" && !opt.require_reviewed {
-                opt.require_reviewed = true;
+            if mode == "export" && arg == "--require-previewed" && !opt.require_previewed {
+                opt.require_previewed = true;
             } else if mode == "stills"
                 && let Some(path) = arg.strip_prefix("--out=")
             {

@@ -1,3 +1,4 @@
+//! Experimental. The film CLI builds its own filters in cli/src/audio.rs.
 //! Lower a continuous, normal-speed A/V track to FFmpeg's filter language.
 //! Each source index refers to a matching FFmpeg input (video 0 and audio 0).
 //! Inputs must already share the frame grid, audio rate, geometry and layout.

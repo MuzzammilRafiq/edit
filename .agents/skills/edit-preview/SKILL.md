@@ -9,6 +9,6 @@ Work in film code. Preserve original media and keep creative decisions in the ho
 2. Make every frame reproducible from its timestamp. Run `npm run film -- check NAME`. For failures, read `.edit/build/NAME/report.json`.
 3. Inspect representative frames with `npm run film -- stills NAME --at=0,24`. Use valid frame numbers for the film.
 4. Publish with `npm run film -- preview NAME`. Use `--range=START:END` for an excerpt and identify it as such. The end is exclusive. Report automated checks separately from anything you watched or heard.
-5. Export on request with `npm run film -- export NAME --require-reviewed`. If inputs changed or only an excerpt was previewed, flag that before delivery. Render from originals.
+5. Export on request with `npm run film -- export NAME --require-previewed`. If inputs changed or only an excerpt was previewed, flag that before delivery. Render from originals.
 
 Other renderers can stage a hidden file in `.edit/previews/`, verify decoding, frame count and audio sync with ffprobe, then atomically rename it to a fresh name such as `review-003.mp4`. Keep source media private.

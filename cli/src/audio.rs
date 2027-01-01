@@ -20,7 +20,14 @@ pub fn configure(
     let mut clips = Vec::new();
     let mut cursor = 0;
     let mut inputs = 0;
-    let mut add = |sound: &Sound, at: u64, until: u64, speed: f64, clip: bool| -> Result<()> {
+    let mut add = |asset: &str,
+                   from: u64,
+                   sound: &Sound,
+                   at: u64,
+                   until: u64,
+                   speed: f64,
+                   clip: bool|
+     -> Result<()> {
         let (a, b) = (at.max(start), until.min(end));
         if a >= b {
             return Ok(());
@@ -31,11 +38,11 @@ pub fn configure(
         let delay = sample(a) - sample(start);
         inputs += 1;
         let index = inputs;
-        let mut src = sample(sound.from) + offset;
+        let mut src = sample(from) + offset;
         let mut count = length;
         let mut tempo = String::new();
         if speed != 1. {
-            src = sample(sound.from) + (offset as f64 * speed).round() as u128;
+            src = sample(from) + (offset as f64 * speed).round() as u128;
             count = ((length as f64 * speed).ceil() as u128)
                 .checked_add(2048)
                 .context("Audio segment too long")?;
@@ -60,7 +67,7 @@ pub fn configure(
             cmd.arg("-ss").arg(seek.to_string());
             src -= seek * 48000;
         }
-        cmd.arg("-i").arg(&assets.files[&sound.asset]);
+        cmd.arg("-i").arg(&assets.files[asset]);
         let end_sample = src.checked_add(count).context("Audio sample overflow")?;
         let mut chain = format!(
             "[{index}:a:0]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=start_sample={src}:end_sample={end_sample},asetpts=N/SR/TB{tempo}"
@@ -109,17 +116,25 @@ pub fn configure(
     for scene in &plan.scenes {
         if let Some(c) = &scene.clip
             && !c.muted
-            && assets.audio.contains(&c.sound.asset)
+            && assets.audio.contains(&c.asset)
         {
             has_audio = true;
-            add(&c.sound, scene.start, scene.end, c.speed, true)?;
+            add(
+                &c.asset,
+                c.from,
+                &c.sound,
+                scene.start,
+                scene.end,
+                c.speed,
+                true,
+            )?;
         }
     }
     if let Some(asset) = &plan.soundtrack {
-        add(&Sound::new(asset), 0, plan.frames, 1., false)?;
+        add(asset, 0, &Sound::default(), 0, plan.frames, 1., false)?;
     }
     for t in &plan.audio {
-        add(&t.sound, t.at, t.at + t.frames, 1., false)?;
+        add(&t.asset, t.from, &t.sound, t.at, t.at + t.frames, 1., false)?;
     }
     if !has_audio && plan.soundtrack.is_none() && plan.audio.is_empty() {
         return Ok(false);

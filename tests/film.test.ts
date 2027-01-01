@@ -20,7 +20,7 @@ interface BuildReport {
   status: 'passed' | 'failed' | 'stale'
   sequence: number
   published: boolean
-  review: { reviewedFullFilm: boolean; matchesReviewedPreview: boolean }
+  latestPreview: { fullFilm: boolean; matchesInputs: boolean }
   failure?: {
     stage: string
     message: string
@@ -64,6 +64,15 @@ function isolatedEnv(root: string) {
     EDIT_PREVIEWS_DIR: join(root, 'previews'),
   }
 }
+
+test('the example films pass their checks', (t) => {
+  const temp = mkdtempSync(join(tmpdir(), 'edit-examples-'))
+  t.after(() => rmSync(temp, { recursive: true, force: true }))
+  for (const [name, frames] of [['umbra', 144], ['totality', 420]] as const) {
+    const plan = execFileSync(cli, ['check', name], { env: isolatedEnv(temp), encoding: 'utf8' })
+    assert.equal(JSON.parse(plan).frames, frames)
+  }
+})
 
 test('a fresh film loads footage, a graphic and sync audio, and renders a scene in isolation', async (t) => {
   const name = 'test-' + randomUUID()
@@ -225,7 +234,6 @@ test('footage import, cuts, reordering, audio sync, layered audio, overlays and 
   assert.deepEqual(probed[0].size, [320, 180])
   assert.deepEqual(probed[0].rate, [24, 1])
   assert.equal(probed[0].frames, 48)
-  assert.equal(probed[0].browserPlayable, true)
   assert.ok(probed[0].audio)
   assert.equal(probed[2].kind, 'audio')
 
@@ -318,7 +326,9 @@ pub fn film() -> Film {
             f.draw_fit(&f.video("take2",f.seconds)?,"cover",1.)?;
             f.draw_fit(&f.video("take1",f.clip_seconds.unwrap())?,"cover",f.ease(0.,0.5))
         }));
-    film.audio.push(Track{at:0,frames:36,sound:Sound{volume:0.3,fade_in:0.4,fade_out:0.4,..Sound::new("audio1")}});
+    let mut bed=Track::new("audio1",0,36);
+    bed.sound=Sound{volume:0.3,fade_in:0.4,fade_out:0.4};
+    film.audio.push(bed);
     film
 }
 `,
@@ -409,7 +419,7 @@ pub fn film()->Film{let broken:u64="invalid"; Film::new([160,90],[24,1])}
   assert.ok(report.failure?.file?.endsWith('film.rs'))
 })
 
-test('stale preview finishing late never replaces a newer preview, and export tracks review match', async (t) => {
+test('stale preview finishing late never replaces a newer preview, and export checks the latest preview', async (t) => {
   const name = 'test-' + randomUUID()
   const root = join('films', name)
   const envDir = mkdtempSync(join(tmpdir(), 'edit-stale-'))
@@ -502,17 +512,17 @@ pub fn film()->Film{
   assert.equal(reportAfterRace.sequence, 2)
   assert.equal(reportAfterRace.published, true)
 
-  // Export with --require-reviewed succeeds because inputs match preview #2
-  const exportLines = run('export', name, '--require-reviewed').trim().split('\n')
+  // Export with --require-previewed succeeds because inputs match preview #2
+  const exportLines = run('export', name, '--require-previewed').trim().split('\n')
   const exportFile = exportLines[exportLines.length - 1]
   assert.ok(existsSync(exportFile))
   const exportReport = JSON.parse(
     readFileSync(join(envDir, 'build', name, 'report.json'), 'utf8'),
   ) as BuildReport
-  assert.equal(exportReport.review.matchesReviewedPreview, true)
-  assert.equal(exportReport.review.reviewedFullFilm, true)
+  assert.equal(exportReport.latestPreview.matchesInputs, true)
+  assert.equal(exportReport.latestPreview.fullFilm, true)
 
-  // Modify film without re-previewing -> --require-reviewed must reject!
+  // Modify film without re-previewing -> --require-previewed must reject!
   writeFileSync(
     join(root, 'film.rs'),
     `use edit_film::*;
@@ -526,7 +536,7 @@ pub fn film()->Film{
 `,
   )
   assert.throws(
-    () => run('export', name, '--require-reviewed'),
+    () => run('export', name, '--require-previewed'),
     /changed since the last published preview/,
   )
 })
@@ -685,7 +695,7 @@ test('deep audio trims preserve the pulse and a one-frame AAC excerpt verifies',
     `use edit_film::*;
 pub fn film()->Film {
     let mut track=Track::new("pulse",0,60);
-    track.sound.from=420;
+    track.from=420;
     Film::new([160,90],[60,1]).asset("pulse","audio","pulse.wav")
         .scene(Scene::new("only",60).draw(|_|Ok(()))).audio(track)
 }`,

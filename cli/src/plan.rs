@@ -15,18 +15,21 @@ pub struct Asset {
     pub file: String,
 }
 
+/// Volume and fades in seconds for a clip or an audio layer.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Sound {
-    pub asset: String,
-    pub from: u64,
     pub volume: f64,
     pub fade_in: f64,
     pub fade_out: f64,
 }
 
+/// Footage for one scene. `from` is the first source frame, counted at the film
+/// rate, for both the picture and its sound.
 #[derive(Serialize)]
 pub struct Clip {
+    pub asset: String,
+    pub from: u64,
     #[serde(flatten)]
     pub sound: Sound,
     pub speed: f64,
@@ -47,14 +50,19 @@ pub struct Scene {
     pub clip: Option<Clip>,
 }
 
+/// An extra audio layer placed at a film frame.
 #[derive(Serialize)]
 pub struct Track {
+    pub asset: String,
+    pub from: u64,
     #[serde(flatten)]
     pub sound: Sound,
     pub at: u64,
     pub frames: u64,
 }
 
+/// Exported to film code as `Film`. `compile` validates it and fills in scene
+/// start and end frames.
 #[derive(Serialize)]
 pub struct Plan {
     pub name: String,
@@ -93,18 +101,17 @@ impl Plan {
                 "Invalid soundtrack {id}"
             );
         }
-        let validate = |s: &Sound| -> Result<()> {
+        let validate = |asset: &str, from: u64, s: &Sound| -> Result<()> {
             ensure!(
-                matches!(kind(&s.asset), Some("audio" | "video"))
+                matches!(kind(asset), Some("audio" | "video"))
                     && s.volume.is_finite()
                     && s.fade_in.is_finite()
                     && s.fade_out.is_finite()
                     && s.volume >= 0.
                     && s.fade_in >= 0.
                     && s.fade_out >= 0.
-                    && s.from < 1 << 53,
-                "Invalid audio or clip settings for {}",
-                s.asset
+                    && from < 1 << 53,
+                "Invalid audio or clip settings for {asset}"
             );
             Ok(())
         };
@@ -132,9 +139,9 @@ impl Plan {
             );
             s.end = self.frames;
             if let Some(c) = &s.clip {
-                validate(&c.sound)?;
+                validate(&c.asset, c.from, &c.sound)?;
                 ensure!(
-                    kind(&c.sound.asset) == Some("video")
+                    kind(&c.asset) == Some("video")
                         && (0.05..=100.).contains(&c.speed)
                         && matches!(c.fit.as_str(), "contain" | "cover" | "fill"),
                     "Invalid clip in {} (expected video, speed 0.05–100, and contain, cover or fill)",
@@ -143,7 +150,7 @@ impl Plan {
             }
         }
         for t in &mut self.audio {
-            validate(&t.sound)?;
+            validate(&t.asset, t.from, &t.sound)?;
             ensure!(t.at < self.frames, "Audio starts beyond film");
             ensure!(
                 t.frames > 0 && t.frames <= self.frames - t.at,
@@ -238,7 +245,9 @@ impl Plan {
 impl Track {
     pub fn new(asset: &str, at: u64, frames: u64) -> Self {
         Self {
-            sound: Sound::new(asset),
+            asset: asset.into(),
+            from: 0,
+            sound: Sound::default(),
             at,
             frames,
         }
@@ -264,11 +273,9 @@ impl Scene {
         self
     }
 }
-impl Sound {
-    pub fn new(asset: &str) -> Self {
+impl Default for Sound {
+    fn default() -> Self {
         Self {
-            asset: asset.into(),
-            from: 0,
             volume: 1.,
             fade_in: 0.,
             fade_out: 0.,
@@ -278,10 +285,9 @@ impl Sound {
 impl Clip {
     pub fn new(asset: &str, from: u64) -> Self {
         Self {
-            sound: Sound {
-                from,
-                ..Sound::new(asset)
-            },
+            asset: asset.into(),
+            from,
+            sound: Sound::default(),
             speed: 1.,
             muted: false,
             visible: true,
@@ -342,18 +348,10 @@ mod tests {
             p.scenes[0].clip.as_mut().unwrap().speed = f64::MAX;
         });
         invalid(|p| {
-            p.audio.push(Track {
-                at: 60,
-                frames: 1,
-                sound: Sound::new("bgm"),
-            })
+            p.audio.push(Track::new("bgm", 60, 1));
         });
         invalid(|p| {
-            p.audio.push(Track {
-                at: 40,
-                frames: 25,
-                sound: Sound::new("bgm"),
-            })
+            p.audio.push(Track::new("bgm", 40, 25));
         });
     }
 }

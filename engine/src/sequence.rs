@@ -1,3 +1,4 @@
+//! Experimental. Films do not use this yet, see `Clip` and `Track` in cli/src/plan.rs.
 //! Non-destructive clip placement and lookup adapted from Bloodshot's
 //! edit/sequence.blood and edit/ops.blood. Tracks are independent values.
 //! Use the same track for picture and sound when they must move together.

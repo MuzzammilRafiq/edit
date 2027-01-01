@@ -1,5 +1,5 @@
 //! Adapted from core/time_envelopes.blood and core/ease.blood.
-//! Use f64 to match JavaScript and keep custom curves composable.
+//! Use f64 like Cairo and keep custom curves composable.
 
 pub fn ramp(t: u64, start: u64, duration: u64) -> f64 {
     if t <= start {
