@@ -221,6 +221,7 @@ fn serve(build: &mut Build, name: &str, film: fn() -> Film, socket: &mut UnixStr
     let [n, d] = plan.rate;
     let chunk = ((n as f64 / d as f64 / 2.).ceil() as u64).max(1);
     let info = json!({
+        "details": crate::monitor::details(&plan, &assets, [0, plan.frames]),
         "frames": plan.frames,
         "rate": plan.rate,
         "width": stage.width,
@@ -335,7 +336,14 @@ fn serve(build: &mut Build, name: &str, film: fn() -> Film, socket: &mut UnixStr
     let mut released_proxies = false;
     let res = (|| -> Result<()> {
         while let Ok((kind, index)) = rx.recv() {
-            ensure!(index < plan.frames && kind <= 2, "Invalid playback request");
+            ensure!(index < plan.frames && kind <= 3, "Invalid playback request");
+            if kind == 3 {
+                match crate::guard(|| stage.layer_hits(index)) {
+                    Ok(bytes) => send(socket, &bytes, false)?,
+                    Err(e) => send(socket, format!("{e:#}").as_bytes(), true)?,
+                }
+                continue;
+            }
             if kind == 2 {
                 let end = (index + chunk).min(plan.frames);
                 let pcm = if let Some(bytes) = mixer.as_ref().and_then(|m| m.try_mix(index, end)) {

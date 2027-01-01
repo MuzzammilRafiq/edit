@@ -1,15 +1,16 @@
-import { useEffect, useRef, useState } from 'react'
-import { Pause, Play } from 'lucide-react'
+import { useRef, useState } from 'react'
+import type { Details } from './playback'
+import { Player } from './Player'
 
-function time(seconds: number) {
-  const pad = (n: number) => String(Math.floor(n)).padStart(2, '0')
-  return pad(seconds / 60) + ':' + pad(seconds % 60)
+export interface Render {
+  name: string
+  details?: Details
 }
 
-export function Preview({ name }: { name: string }) {
+export function Preview({ render }: { render: Render }) {
   const player = useRef<HTMLVideoElement>(null)
-  const [active, setActive] = useState<string>()
-  const [portrait, setPortrait] = useState(false)
+  const [active, setActive] = useState<Render>()
+  const [size, setSize] = useState<[number, number]>()
   const [playing, setPlaying] = useState(false)
   const [position, setPosition] = useState(0)
   const [duration, setDuration] = useState(0)
@@ -24,9 +25,9 @@ export function Preview({ name }: { name: string }) {
     else video.pause()
   }
 
-  // Keep the previous player mounted until the replacement decodes a picture.
+  // Keep the previous player and its details until the replacement decodes a picture.
   function ready(video: HTMLVideoElement, file: string) {
-    if (file !== name || file === active) return
+    if (file !== render.name || file === active?.name) return
     if (!video.videoWidth || !Number.isFinite(video.duration) || !video.duration) {
       setFailed(file)
       return
@@ -35,60 +36,35 @@ export function Preview({ name }: { name: string }) {
     old?.pause()
     const at = old && !old.ended && old.currentTime < video.duration ? old.currentTime : 0
     if (at) video.currentTime = at
-    setPortrait(video.videoHeight > video.videoWidth)
     setPosition(at)
+    setSize([video.videoWidth, video.videoHeight])
     setDuration(video.duration)
     setPlaying(false)
     setFailed(undefined)
-    setActive(file)
+    setActive(render)
   }
 
-  const files = active && active !== name ? [active, name] : [name]
-  return <>
-    <div className="screen" data-portrait={portrait}>
-      {files.map(file => <video key={file} data-name={file}
-        ref={file === active ? player : undefined}
-        aria-label="Preview" hidden={file !== active} src={'/api/media/' + encodeURIComponent(file)}
-        preload="auto" playsInline disablePictureInPicture onClick={toggle}
-        onLoadedData={event => ready(event.currentTarget, file)}
-        onTimeUpdate={event => { if (file === active) setPosition(event.currentTarget.currentTime) }}
-        onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
-        onError={() => setFailed(file)} />)}
-      {!active && <span>{failed === name ? 'Preview unavailable' : 'Loading preview…'}</span>}
-    </div>
-    {active && <Transport playing={playing} position={position} duration={duration} toggle={toggle}
-      seek={seconds => {
-        if (player.current) player.current.currentTime = seconds
-        setPosition(seconds)
-      }}/>}
-    {failed === name && <p role="alert">
-      {active && active !== name ? 'The new render could not play. Showing the previous preview.' : 'This render could not play.'}
-    </p>}
-  </>
-}
-
-export function Transport({ playing, position, duration, toggle, seek }: {
-  playing: boolean, position: number, duration: number, toggle: () => void, seek: (time: number) => void
-}) {
-  useEffect(() => {
-    function shortcut(event: KeyboardEvent) {
-      if (event.code !== 'Space' || event.target instanceof HTMLButtonElement) return
-      event.preventDefault()
-      if (!event.repeat) toggle()
-    }
-    window.addEventListener('keydown', shortcut)
-    return () => window.removeEventListener('keydown', shortcut)
-  }, [toggle])
-
-  return <div className="transport">
-      <button aria-label={playing ? 'Pause' : 'Play'} title="Space" onClick={toggle}>
-        {playing ? <Pause size={17} fill="currentColor"/> : <Play size={17} fill="currentColor"/>}
-      </button>
-      <time>{time(position)}</time>
-      <input aria-label="Playback position" type="range" min={0} max={duration} step="any"
-        value={position} aria-valuetext={time(position)}
-        style={{backgroundSize: (100 * position / duration) + '% 3px, 100% 3px'}}
-        onChange={event => seek(event.target.valueAsNumber)}/>
-      <time>{time(duration)}</time>
-    </div>
+  const replacing = active && active.name !== render.name
+  const files = replacing ? [active.name, render.name] : [render.name]
+  const current = replacing ? active : render
+  const error = failed === render.name
+    ? replacing ? 'The new render could not play. Showing the previous preview.' : 'This render could not play.'
+    : undefined
+  return <Player file={current.name} details={current.details} playing={playing} error={error}
+    size={size}
+    position={position} duration={duration} toggle={toggle}
+    seek={seconds => {
+      if (player.current) player.current.currentTime = seconds
+      setPosition(seconds)
+    }}>
+    {files.map(file => <video key={file} data-name={file}
+      ref={file === active?.name ? player : undefined}
+      aria-label="Preview" hidden={file !== active?.name} src={'/api/media/' + encodeURIComponent(file)}
+      preload="auto" playsInline disablePictureInPicture onClick={toggle}
+      onLoadedData={event => ready(event.currentTarget, file)}
+      onTimeUpdate={event => { if (file === active?.name) setPosition(event.currentTarget.currentTime) }}
+      onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
+      onError={() => setFailed(file)} />)}
+    {!active && <span>{error ? 'Preview unavailable' : 'Loading preview…'}</span>}
+  </Player>
 }

@@ -32,6 +32,25 @@ impl Previews {
         }
     }
 
+    // An external renderer can publish a movie with no Edit metadata. Never
+    // associate the last Edit build with a different file or follow symlinks.
+    async fn details(&self, name: &str) -> Option<Value> {
+        let dir = self.0.parent()?.join(".edit");
+        if !fs::symlink_metadata(&dir).await.ok()?.is_dir() {
+            return None;
+        }
+        let path = dir.join("latest-preview.json");
+        let meta = fs::symlink_metadata(&path).await.ok()?;
+        if !meta.is_file() || meta.len() > 4 << 20 {
+            return None;
+        }
+        let mut latest: Value = serde_json::from_slice(&fs::read(path).await.ok()?).ok()?;
+        if latest["output"] != format!("previews/{name}") {
+            return None;
+        }
+        Some(latest.get_mut("details")?.take())
+    }
+
     pub async fn latest(&self) -> std::io::Result<Option<String>> {
         if !self.available().await? {
             return Ok(None);
@@ -62,7 +81,11 @@ pub async fn current(State(previews): State<Previews>) -> Result<Json<Value>, St
         .latest()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(json!({"name": name})))
+    let details = match &name {
+        Some(name) => previews.details(name).await,
+        None => None,
+    };
+    Ok(Json(json!({"name": name, "details": details})))
 }
 
 pub async fn media(

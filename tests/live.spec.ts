@@ -46,6 +46,7 @@ test('live playback, seeks, audio, proxies, hot reload and recovery without publ
     const slider = page.getByRole('slider')
     const alert = page.getByRole('alert')
     await page.addInitScript(() => {
+      navigator.clipboard.writeText = async text => { document.body.dataset.copied = text }
       const start = AudioBufferSourceNode.prototype.start
       AudioBufferSourceNode.prototype.start = function (...args) {
         const samples = this.buffer?.getChannelData(0)
@@ -55,10 +56,38 @@ test('live playback, seeks, audio, proxies, hot reload and recovery without publ
         start.apply(this, args)
       }
     })
+    await page.emulateMedia({ colorScheme: 'dark' })
     await page.goto(url)
     await expect(canvas).toHaveAttribute('data-frame', '0', { timeout: 120_000 })
     await expect(slider).toHaveAttribute('max', '4')
     await expect(page.locator('video')).toHaveCount(0)
+    const panel = page.getByRole('complementary')
+    await expect(panel).toContainText('take1.mp4')
+    await expect(panel).toContainText('With audio')
+    await expect(panel).toContainText('1280 × 720')
+    await page.getByRole('button', { name: 'Next frame' }).click()
+    await expect(canvas).toHaveAttribute('data-frame', '1')
+    // A system theme change must restyle the same player without resetting the playhead.
+    const root = page.locator('html')
+    await expect(root).toHaveCSS('background-color', 'rgb(16, 16, 18)')
+    await expect(panel).toHaveCSS('background-color', 'rgb(25, 25, 28)')
+    await page.emulateMedia({ colorScheme: 'light' })
+    await expect(root).toHaveCSS('background-color', 'rgb(246, 246, 248)')
+    await expect(panel).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+    await expect(canvas).toHaveAttribute('data-frame', '1')
+    await page.getByRole('button', { name: 'Take1' }).click()
+    await expect(canvas).toHaveAttribute('data-frame', '0')
+    await page.getByRole('button', { name: 'Hide project details' }).click()
+    await expect(panel).toBeHidden()
+    await page.getByRole('button', { name: 'Show project details' }).click()
+    await page.keyboard.press('f')
+    const exit = page.getByRole('button', { name: 'Exit fullscreen' })
+    await expect(exit).toHaveCSS('color', 'rgb(215, 215, 221)')
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await expect(root).toHaveCSS('background-color', 'rgb(16, 16, 18)')
+    await expect(exit).toHaveCSS('color', 'rgb(215, 215, 221)')
+    await page.keyboard.press('f')
+    await expect(page.getByRole('button', { name: 'Enter fullscreen' })).toBeVisible()
     const pixel = () =>
       canvas.evaluate((canvas) => {
         const copy = document.createElement('canvas').getContext('2d')!
@@ -96,6 +125,17 @@ test('live playback, seeks, audio, proxies, hot reload and recovery without publ
     await slider.fill('0.5')
     await slider.fill('2')
     await expect(canvas).toHaveAttribute('data-frame', '48')
+    await page.getByRole('button', { name: 'Copy reference' }).click()
+    const scene = page.getByRole('button', { name: 'Take1' })
+    await scene.hover()
+    await expect(scene).toHaveAttribute('data-highlight', '')
+    await scene.click()
+    await expect(page.locator('body')).toHaveAttribute('data-copied', /Scene "take1" · film frame 0/)
+    await expect(slider).toHaveValue('2')
+    await canvas.click({ modifiers: ['ControlOrMeta'] })
+    await expect(page.locator('body')).toHaveAttribute('data-copied',
+      /Film frame 48 .*Current scene "take1" · assets\/footage\/take1.mp4.*Picture point .*1280×720/s)
+    await expect(page.getByRole('button', { name: 'Play' })).toBeVisible()
     await expect
       .poll(
         () =>
@@ -127,6 +167,8 @@ fn film() -> Film {
             Ok(())
         }))
 }`)
+    await expect(panel).toContainText('Second', { timeout: 15_000 })
+    await expect(panel).toContainText('take1.mp4')
     const sample = (x: number, y: number) => canvas.evaluate((node, [x, y]) => {
       const copy = document.createElement('canvas').getContext('2d')!
       copy.drawImage(node, x, y, 1, 1, 0, 0, 1, 1)
@@ -134,6 +176,37 @@ fn film() -> Film {
     }, [x, y])
     await expect.poll(async () => (await sample(20, 20))[0]).toBeGreaterThan(230)
     await expect.poll(async () => (await sample(295, 220))[1]).toBeGreaterThan(230)
+    const timeline = page.getByRole('region', { name: 'Timeline' })
+    const camera = timeline.locator('[data-segment="camera"]')
+    await expect(camera).toContainText('take1.mp4')
+    await expect(camera).toHaveAttribute('data-reference', /00:01.000 – 00:03.000.*frames \[24, 72\)/)
+    await expect(timeline.locator('[data-kind="Audio"]')).toContainText('take1.mp4')
+    await expect(timeline.locator('[data-kind="Graphics"]')).toContainText('Title')
+    await panel.getByText('take1.mp4').hover()
+    await expect(timeline.locator('.segment[data-related=true]')).toHaveCount(2)
+    const picker = page.getByRole('button', { name: 'Copy reference' })
+    await picker.click()
+    // Empty space in the lane is neither a selection nor a seek.
+    await camera.locator('..').click({ position: { x: 3, y: 10 } })
+    await expect(picker).toHaveAttribute('aria-pressed', 'true')
+    await camera.locator('span').click()
+    await expect(page.locator('body')).toHaveAttribute('data-copied',
+      /Layer "camera".*assets\/footage\/take1.mp4.*frames \[24, 72\).*Timeline.tsx/s)
+    await expect(slider).toHaveValue('2')
+    const bounds = (await canvas.boundingBox())!
+    const point = (x: number, y: number) => ({ position: { x: x * bounds.width / 640, y: y * bounds.height / 360 } })
+    await picker.click()
+    await canvas.hover(point(295, 220))
+    await expect(page.locator('.pick-label')).toContainText('Layer "title"')
+    await expect(timeline.locator('[data-linked]')).toContainText('Title')
+    await canvas.click(point(295, 220))
+    await expect(page.locator('body')).toHaveAttribute('data-copied', /Layer "title".*Film frame 48/s)
+    await canvas.click({ ...point(20, 20), modifiers: ['ControlOrMeta'] })
+    await expect(page.locator('body')).toHaveAttribute('data-copied', /Layer "camera".*take1.mp4/)
+    await canvas.click({ ...point(490, 220), modifiers: ['ControlOrMeta'] })
+    await expect(page.locator('body')).toHaveAttribute('data-copied', /Edit · Scene "second"/)
+    await timeline.locator('[data-segment="first"]').click({ position: { x: 3, y: 10 } })
+    await expect(canvas).toHaveAttribute('data-frame', '0')
     await slider.fill('3')
     await expect(canvas).toHaveAttribute('data-frame', '72')
     expect((await sample(20, 20))[2]).toBeGreaterThan(230)
@@ -141,6 +214,13 @@ fn film() -> Film {
     await expect(canvas).toHaveAttribute('data-frame', '24')
     expect((await sample(20, 20))[0]).toBeGreaterThan(230)
     expect((await sample(110, 220))[1]).toBeGreaterThan(230)
+    await picker.click()
+    await canvas.hover(point(110, 220))
+    await expect(page.locator('.pick-label')).toContainText('Layer "title"')
+    await canvas.hover(point(295, 220))
+    await expect(page.locator('.pick-label')).toContainText('Scene "first"')
+    await page.keyboard.press('Escape')
+    await expect(page.locator('[data-linked], [data-highlight]')).toHaveCount(0)
     writeFileSync(source, 'this is not valid rust')
     await expect(alert).toBeVisible({ timeout: 15_000 })
     await slider.fill('1.5')
@@ -154,6 +234,7 @@ fn film() -> Film {
     )
     await expect(alert).toHaveCount(0, { timeout: 15_000 })
     await expect.poll(async () => (await pixel())[1]).toBeGreaterThan(240)
+    await expect(panel).not.toContainText('take1.mp4')
     await expect(canvas).toHaveAttribute('data-frame', '36')
     await expect(slider).toHaveValue('1.5')
     // Idle prefetch hits the panic first. The renderer must survive it and

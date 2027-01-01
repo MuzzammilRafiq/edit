@@ -342,7 +342,13 @@ impl Build {
         write(&path, &self.report)
     }
 
-    pub fn publish(&mut self, plan: &Plan, snapshot: &Snapshot, stage: &Path) -> Result<()> {
+    pub fn publish(
+        &mut self,
+        plan: &Plan,
+        snapshot: &Snapshot,
+        stage: &Path,
+        details: Value,
+    ) -> Result<()> {
         // Hash large files outside the lock. Recheck timestamps and sequence at commit.
         let verified_at = std::time::SystemTime::now();
         let unchanged = snapshot.unchanged(plan).unwrap_or(false);
@@ -384,6 +390,7 @@ impl Build {
                 "totalFrames": plan.frames,
                 "fullFilm": range==&json!([0,plan.frames]),
                 "output": output,
+                "details": details,
                 "timestamp": chrono::Utc::now().to_rfc3339(),
             }),
         )

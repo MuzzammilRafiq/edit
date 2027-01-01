@@ -6,6 +6,7 @@ mod ffmpeg;
 mod libav;
 mod live;
 mod media;
+mod monitor;
 mod options;
 mod plan;
 mod proxy;

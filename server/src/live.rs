@@ -107,7 +107,7 @@ async fn monitor(mut socket: WebSocket, mut rx: watch::Receiver<Revision>) {
                     let Ok((revision, kind, index)) = serde_json::from_str::<(u64, u8, u64)>(&text) else { return };
                     let Some(render) = current.render.as_ref() else { continue };
                     if current.info["revision"] != revision { continue; }
-                    if kind > 2 || index >= current.info["frames"].as_u64().unwrap_or(0) { return; }
+                    if kind > 3 || index >= current.info["frames"].as_u64().unwrap_or(0) { return; }
                     let (tx, rx_reply) = oneshot::channel();
                     if render.send((kind, index, tx)).is_err() { return; }
                     pending.push_back(rx_reply);

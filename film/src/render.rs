@@ -591,7 +591,8 @@ pub fn movie(
         build.report["output"] = json!(output);
     } else {
         build.step("publish");
-        build.publish(plan, snapshot, &stage.0)?;
+        let details = crate::monitor::details(plan, assets, range);
+        build.publish(plan, snapshot, &stage.0, details)?;
     }
     if let Some(path) = build.report["output"].as_str() {
         println!("{}", Path::new(path).canonicalize()?.display());

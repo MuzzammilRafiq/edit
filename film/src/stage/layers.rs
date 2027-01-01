@@ -210,6 +210,66 @@ impl Stage<'_> {
         )
     }
 
+    // Only requested for inspection of a paused live frame. Render each layer in
+    // isolation so transparent holes, moving drawings and clip padding pass through.
+    pub(crate) fn layer_hits(&self, index: u64) -> Result<Vec<u8>> {
+        let span = self.plan.span(index);
+        self.retain_layers(span);
+        let mut hits = Vec::new();
+        for &i in &span.layers[self.covering_layer(span).unwrap_or(0)..] {
+            let layer = &self.plan.layers[i];
+            let mut image = ImageSurface::create(Format::ARgb32, self.width, self.height)?;
+            self.draw_layer(&image, i, layer, index)?;
+            let stride = image.stride() as usize;
+            let pixels = image.data().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let (w, h) = (self.width as usize, self.height as usize);
+            let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+            // Run-length encode occupied 4px cells. This keeps text easy to
+            // point at without making the gaps between distant shapes clickable.
+            let mut runs = Vec::new();
+            let mut alpha = 0u64;
+            let mut filled = true;
+            for y in (0..h).step_by(4) {
+                let mut occupied = vec![false; w.div_ceil(4)];
+                for row in y..(y + 4).min(h) {
+                    for (x, px) in pixels[row * stride..][..w * 4].chunks_exact(4).enumerate() {
+                        let a = px[3];
+                        if a == 0 {
+                            filled = false;
+                            continue;
+                        }
+                        alpha += u64::from(a);
+                        occupied[x / 4] = true;
+                        left = left.min(x);
+                        right = right.max(x + 1);
+                        top = top.min(row);
+                        bottom = bottom.max(row + 1);
+                    }
+                }
+                let mut begin = None;
+                for (x, set) in occupied.into_iter().chain([false]).enumerate() {
+                    if set {
+                        begin.get_or_insert(x);
+                    } else if let Some(start) = begin.take() {
+                        runs.push([y, start * 4, x * 4]);
+                    }
+                }
+            }
+            if runs.is_empty() {
+                continue;
+            }
+            // A translucent full-frame wash should leave the shot selectable.
+            let wash = filled && alpha < (w * h) as u64 * 200;
+            if !wash {
+                hits.push(serde_json::json!({
+                    "id": layer.scene.id, "bounds": [left, top, right - left, bottom - top],
+                    "runs": runs,
+                }));
+            }
+        }
+        Ok(serde_json::to_vec(&hits)?)
+    }
+
     pub(super) fn draw_layers(
         &self,
         surface: &ImageSurface,

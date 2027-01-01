@@ -53,6 +53,12 @@ Each folder is a standalone Cargo project. [AGENTS.md](template/AGENTS.md) and t
 | `edit play --files` | Play completed drafts from `previews/` without executing the film |
 | `edit export --require-previewed` | Write a full-resolution file to `output/` if the latest full preview matches |
 
+Press **Space** to play or pause and **F** to toggle fullscreen. For live films and new Edit previews, use the arrow keys to step through frames or select a scene to jump to its start. The side panel lists the film’s resolution, frame rate, video and audio sources, and registered images and fonts. Hide it with the panel button for a larger picture.
+
+The timeline below the picture shows when each scene, graphic, video layer and audio clip plays. Click or drag to scrub. Hover over a file in the side panel to highlight every use on the timeline. The timeline is read-only. Files without Edit metadata use a simple seek bar.
+
+Choose **Copy reference** to pause and inspect the picture, timeline or controls. Hover to check the target, then click to copy it for your agent. You can also **Cmd-click** on Mac or **Ctrl-click** on Windows and Linux. Press **Esc** to cancel. A timeline reference includes the clip’s time range and original film frames. On paused live frames you can pick individual drawn layers. For a flattened preview, pick the graphic’s timeline block to identify it precisely.
+
 Live playback uses a bounded frame cache, lower-resolution footage proxies in `.edit/proxies/` and a short lookahead. Scrubbing requests the latest position. A failed compilation leaves the previous version available. Slow effects can drop frames during playback. Pause to see the selected frame at normal monitor resolution.
 
 For a verified review file, run `edit preview` and open the address from `edit play --files`. Live playback does not count toward `--require-previewed`. The full preview and export commands always use the original assets.

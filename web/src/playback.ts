@@ -1,6 +1,44 @@
 import { compositor } from './compositor'
 
+export type Rect = [number, number, number, number]
+
+interface Span {
+  id: string
+  start: number
+  end: number
+}
+
+export interface Layer extends Span {
+  clip?: string
+  rect?: Rect | null
+  contain?: [number, number] | null
+}
+
+export interface Hit {
+  id: string
+  bounds: Rect
+  runs: [number, number, number][]
+}
+
+export interface Details {
+  name: string
+  size: [number, number]
+  rate: [number, number]
+  startFrame: number
+  frames: number
+  scenes: { id: string; start: number; clip?: string }[]
+  layers?: Layer[]
+  sounds?: (Span & { file: string })[]
+  assets: {
+    file: string
+    kind: 'video' | 'audio' | 'image' | 'font'
+    audio: boolean
+    soundtrack: boolean
+  }[]
+}
+
 interface Film {
+  details: Details
   revision: number
   width: number
   height: number
@@ -11,10 +49,11 @@ interface Film {
 }
 
 export interface Status {
+  hits?: Hit[]
   playing: boolean
   position: number
   duration: number
-  portrait: boolean
+  details?: Details
   error?: string
 }
 
@@ -27,6 +66,8 @@ export function playback(canvas: HTMLCanvasElement, update: (state: Status) => v
   let retry = 0
   let disposed = false
   let animation = 0
+  let inspectTimer = 0
+  let hits: Hit[] | undefined
   let fps = 1
   let epoch = 0
   let playing = false
@@ -52,16 +93,19 @@ export function playback(canvas: HTMLCanvasElement, update: (state: Status) => v
     if (!force && t - lastReportMs < 100) return
     lastReportMs = t
     update({
+      hits,
       playing,
       position,
       error,
       duration: film ? film.frames / fps : 0,
-      portrait: !!film && film.height > film.width,
+      details: film?.details,
     })
   }
 
   function stop() {
     cancelAnimationFrame(animation)
+    clearTimeout(inspectTimer)
+    hits = undefined
     for (const source of sources) source.stop()
     sources.clear()
     frames.clear()
@@ -160,6 +204,14 @@ export function playback(canvas: HTMLCanvasElement, update: (state: Status) => v
     shown = at
     canvas.dataset.frame = String(at)
     canvas.dataset.revision = String(film!.revision)
+    // Only inspect a settled frame. Scrubbing and playback never wait on layer masks.
+    if (!playing && film!.details.layers?.some(l => l.start <= at && at < l.end)) {
+      inspectTimer = window.setTimeout(() => {
+        if (!film || socket.readyState !== WebSocket.OPEN) return
+        inflight.push({ epoch, kind: 3, index: at })
+        socket.send(JSON.stringify([film.revision, 3, at]))
+      }, 100)
+    }
   }
 
   function tick() {
@@ -192,7 +244,7 @@ export function playback(canvas: HTMLCanvasElement, update: (state: Status) => v
       const message = JSON.parse(data)
       if (message.failed) {
         const req = inflight.shift()
-        if (req?.epoch === epoch) fail(message.failed)
+        if (req?.epoch === epoch && req.kind !== 3) fail(message.failed)
         else pump()
         return
       }
@@ -207,7 +259,10 @@ export function playback(canvas: HTMLCanvasElement, update: (state: Status) => v
     }
     const request = inflight.shift()
     if (request?.epoch === epoch && film) {
-      if (request.kind === 2) schedule(data, request.index)
+      if (request.kind === 3) {
+        hits = JSON.parse(new TextDecoder().decode(data))
+        report()
+      } else if (request.kind === 2) schedule(data, request.index)
       else if (!playing) show(data, request.index)
       else {
         frames.set(request.index, data)

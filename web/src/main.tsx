@@ -3,11 +3,14 @@ import { createRoot } from 'react-dom/client'
 import '@fontsource-variable/inter'
 import './style.css'
 import { Live } from './Live'
-import { Preview } from './Preview'
+import { Preview, type Render } from './Preview'
+import { ReferencePicker } from './ReferencePicker'
+import { Header } from './Player'
+import { validDetails } from './DetailsPanel'
 
 function Monitor() {
   const [live, setLive] = useState(false)
-  const [latest, setLatest] = useState<string | null>(null)
+  const [latest, setLatest] = useState<Render>()
   const [offline, setOffline] = useState(false)
 
   useEffect(() => {
@@ -19,13 +22,18 @@ function Monitor() {
           cache: 'no-store', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]),
         })
         if (!response.ok) throw new Error()
-        const { name, live } = await response.json()
+        const { name, live, details } = await response.json()
         setOffline(false)
         if (live) {
           setLive(true)
           return
         }
-        setLatest(name)
+        const metadata = validDetails(details) ? details : undefined
+        setLatest(previous => {
+          if (!name) return undefined
+          if (previous && previous.name === name && !!previous.details === !!metadata) return previous
+          return { name, details: metadata }
+        })
       } catch {
         if (!controller.signal.aborted) setOffline(true)
       }
@@ -35,19 +43,21 @@ function Monitor() {
     return () => { controller.abort(); clearTimeout(timer) }
   }, [])
 
-  return <main>
-    <section aria-label="Video preview">
-      <header><img src="/mark.svg" alt="" width="23" height="22"/>Edit <span>Preview</span></header>
-      {live ? <Live/> : latest ? <Preview name={latest}/> :
-        <div className="waiting">
+  if (live) return <Live/>
+  return <>
+    {latest ? <Preview render={latest}/> : <>
+      <Header title="Preview"><ReferencePicker/></Header>
+      <main>
+        <section className="waiting" aria-label="Video preview">
           <div>
-            <strong>Waiting for a preview</strong>
+            <h1>Waiting for a preview</h1>
             <p>Your agent’s render will appear here.</p>
           </div>
-        </div>}
-      {offline && <p role="alert">Preview server unavailable. Reconnecting…</p>}
-    </section>
-  </main>
+        </section>
+      </main>
+    </>}
+    {offline && <p role="alert">Preview server unavailable. Reconnecting…</p>}
+  </>
 }
 
 createRoot(document.getElementById('root')!).render(<StrictMode><Monitor/></StrictMode>)
