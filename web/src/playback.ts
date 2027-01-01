@@ -18,8 +18,8 @@ export interface Status {
   error?: string
 }
 
-// A single outstanding request bounds the work left over after a seek.
-// Epochs discard a late reply even when the user scrubs back to the same frame.
+// Pipelined requests during playback hide transport latency behind frame decode,
+// while epochs cleanly discard stale replies across seeks and reloads.
 export function playback(canvas: HTMLCanvasElement, update: (state: Status) => void) {
   const paint = compositor(canvas)
   let socket: WebSocket
@@ -34,18 +34,23 @@ export function playback(canvas: HTMLCanvasElement, update: (state: Status) => v
   let shown = -1
   let next = 0
   let quality = 0
-  let pending: { epoch: number; kind: number; index: number } | undefined
+  const inflight: Array<{ epoch: number; kind: number; index: number }> = []
   const frames = new Map<number, ArrayBuffer>()
   let context: AudioContext | undefined
   const sources = new Set<AudioBufferSourceNode>()
   let sound = 0
+  let audioRequested = -1
   let origin: number | undefined
   let error: string | undefined
   let buildError: string | undefined
+  let lastReportMs = 0
   const now = () => (film?.audio && context ? context.currentTime : performance.now() / 1000)
   const index = () => Math.min(film!.frames - 1, Math.floor(position * fps + 1e-7))
 
-  function report() {
+  function report(force = true) {
+    const t = performance.now()
+    if (!force && t - lastReportMs < 100) return
+    lastReportMs = t
     update({
       playing,
       position,
@@ -61,6 +66,7 @@ export function playback(canvas: HTMLCanvasElement, update: (state: Status) => v
     sources.clear()
     frames.clear()
     origin = undefined
+    audioRequested = -1
     playing = false
     epoch++
   }
@@ -82,7 +88,7 @@ export function playback(canvas: HTMLCanvasElement, update: (state: Status) => v
       }
       animation = requestAnimationFrame(tick)
     }
-    report()
+    report(true)
     pump()
   }
 
@@ -94,35 +100,47 @@ export function playback(canvas: HTMLCanvasElement, update: (state: Status) => v
   function fail(reason: unknown) {
     stop()
     error = String(reason)
-    report()
+    report(true)
   }
 
   function pump() {
-    if (!film || pending || socket.readyState !== WebSocket.OPEN) return
-    let kind = quality
-    let at = next
-    if (!playing) {
-      if (shown === index()) return
-      at = index()
-    } else if (film.audio && sound < film.frames && sound / fps - position < 0.85) {
-      kind = 2
-      at = sound
-    } else {
-      at = Math.max(next, index())
-      if (at >= film.frames || at > index() + 5) return
-      next = at + 1
+    if (!film || socket.readyState !== WebSocket.OPEN) return
+    const limit = playing ? 3 : 1
+    while (inflight.length < limit) {
+      let kind = quality
+      let at = next
+      if (!playing) {
+        if (shown === index() || inflight.some((r) => r.epoch === epoch && r.index === index()))
+          return
+        at = index()
+      } else if (
+        film.audio &&
+        sound < film.frames &&
+        audioRequested !== sound &&
+        sound / fps - position < 0.85
+      ) {
+        kind = 2
+        at = sound
+        audioRequested = sound
+      } else {
+        at = Math.max(next, index())
+        if (at >= film.frames || at > index() + 8) return
+        next = at + 1
+      }
+      inflight.push({ epoch, kind, index: at })
+      socket.send(JSON.stringify([film.revision, kind, at]))
     }
-    pending = { epoch, kind, index: at }
-    socket.send(JSON.stringify([film.revision, kind, at]))
   }
 
   function schedule(data: ArrayBuffer, at: number) {
     const ctx = context!
     const pcm = new Float32Array(data)
     const buffer = ctx.createBuffer(2, pcm.length / 2, 48000)
-    for (let channel = 0; channel < 2; channel++) {
-      const out = buffer.getChannelData(channel)
-      for (let i = 0; i < out.length; i++) out[i] = pcm[i * 2 + channel]
+    const left = buffer.getChannelData(0)
+    const right = buffer.getChannelData(1)
+    for (let i = 0; i < left.length; i++) {
+      left[i] = pcm[i * 2]
+      right[i] = pcm[i * 2 + 1]
     }
     const source = ctx.createBufferSource()
     source.buffer = buffer
@@ -134,6 +152,7 @@ export function playback(canvas: HTMLCanvasElement, update: (state: Status) => v
     if (origin === undefined || origin + time < now()) origin = now() + 0.04 - time
     source.start(origin + time)
     sound = Math.min(film!.frames, at + film!.chunk)
+    audioRequested = -1
   }
 
   function show(data: ArrayBuffer, at: number) {
@@ -162,7 +181,7 @@ export function playback(canvas: HTMLCanvasElement, update: (state: Status) => v
         seek(position, false)
         return
       }
-      report()
+      report(false)
     }
     pump()
     animation = requestAnimationFrame(tick)
@@ -172,23 +191,21 @@ export function playback(canvas: HTMLCanvasElement, update: (state: Status) => v
     if (typeof data === 'string') {
       const message = JSON.parse(data)
       if (message.failed) {
-        const current = pending?.epoch === epoch
-        pending = undefined
-        if (current) fail(message.failed)
+        const req = inflight.shift()
+        if (req?.epoch === epoch) fail(message.failed)
         else pump()
         return
       }
       error = buildError = message.error?.slice(0, 500)
-      if (!message.film || film?.revision === message.film.revision) return report()
+      if (!message.film || film?.revision === message.film.revision) return report(true)
       const replacement: Film = message.film
-      pending = undefined
+      inflight.length = 0
       film = replacement
       fps = film.rate[0] / film.rate[1]
       seek(position, false)
       return
     }
-    const request = pending
-    pending = undefined
+    const request = inflight.shift()
     if (request?.epoch === epoch && film) {
       if (request.kind === 2) schedule(data, request.index)
       else if (!playing) show(data, request.index)
@@ -214,7 +231,7 @@ export function playback(canvas: HTMLCanvasElement, update: (state: Status) => v
     socket.onclose = () => {
       if (disposed) return
       film = undefined
-      pending = undefined
+      inflight.length = 0
       fail('Preview server unavailable. Reconnecting…')
       retry = window.setTimeout(connect, 1000)
     }

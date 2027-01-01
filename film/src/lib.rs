@@ -3,6 +3,7 @@
 //! runs it with a job file. The project's `main` hands control to `main` here.
 mod audio;
 mod ffmpeg;
+mod libav;
 mod live;
 mod media;
 mod options;
@@ -20,8 +21,17 @@ use options::Options;
 pub use plan::{Clip, Plan as Film, Scene, Sound, Track};
 use serde_json::json;
 pub use stage::Frame;
+use stage::DecodedImages;
 use state::{Build, Snapshot};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+};
 
 /// Shared with the `edit` command. Films should not use this.
 #[doc(hidden)]
@@ -45,6 +55,96 @@ pub struct Job {
     pub started: std::time::SystemTime,
 }
 
+fn check_boundaries(
+    build: &mut Build,
+    plan: &Film,
+    assets: &media::Assets,
+    decoded: &DecodedImages,
+    stage: &stage::Stage,
+    full: bool,
+) -> Result<()> {
+    let mut targets: Vec<(String, u64)> = Vec::new();
+    for s in &plan.scenes {
+        targets.push((s.id.clone(), s.start));
+        if s.frames > 1 {
+            targets.push((s.id.clone(), s.end - 1));
+        }
+    }
+    let cpus = thread::available_parallelism().map_or(4, |p| p.get());
+    let has_video = plan.scenes.iter().any(|s| s.clip.is_some());
+    let workers = if has_video {
+        cpus.min(targets.len()).min(4)
+    } else {
+        cpus.min(targets.len()).min(8)
+    };
+    let decode_threads = if has_video { 0 } else { 2 };
+    if workers <= 1 {
+        for (scene_id, frame) in targets {
+            build.location["scene"] = json!(scene_id);
+            stage.paint(build, frame)?;
+        }
+        return Ok(());
+    }
+
+    let next = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let first_err: Mutex<Option<(usize, String, u64, anyhow::Error)>> = Mutex::new(None);
+    thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let targets_ref = &targets;
+            let next_ref = &next;
+            let abort_ref = &abort;
+            let err_ref = &first_err;
+            handles.push(s.spawn(move || {
+                let st =
+                    match stage::Stage::new_with_images(plan, assets, decoded, full, decode_threads)
+                    {
+                    Ok(st) => st,
+                    Err(e) => {
+                        let mut slot = err_ref.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some((0, targets_ref[0].0.clone(), targets_ref[0].1, e));
+                        }
+                        abort_ref.store(true, Ordering::Release);
+                        return;
+                    }
+                };
+                let Ok(mut local_build) = Build::resume(json!({})) else {
+                    return;
+                };
+                loop {
+                    if abort_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if pos >= targets_ref.len() {
+                        break;
+                    }
+                    let (ref scene_id, frame) = targets_ref[pos];
+                    if let Err(e) = guard(|| st.paint(&mut local_build, frame)) {
+                        let mut slot = err_ref.lock().unwrap();
+                        if slot.as_ref().is_none_or(|(p, _, _, _)| pos < *p) {
+                            *slot = Some((pos, scene_id.clone(), frame, e));
+                        }
+                        abort_ref.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+
+    if let Some((_, scene_id, frame, err)) = first_err.into_inner().unwrap() {
+        build.location = json!({"frame": frame, "scene": scene_id});
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn run(
     build: &mut Build,
     name: &str,
@@ -66,15 +166,11 @@ fn run(
     // A module might have been edited after rustc read it but before we hashed it.
     snapshot.check_timestamps(started, &generated)?;
     build.report["fingerprint"] = json!(snapshot.fingerprint);
-    let stage = stage::Stage::new(&plan, &assets, matches!(mode, "export" | "stills"))?;
+    let full = matches!(mode, "export" | "stills");
+    let decoded = DecodedImages::load(&plan, &assets)?;
+    let stage = stage::Stage::new_with_images(&plan, &assets, &decoded, full, 0)?;
     build.step("boundaries");
-    for s in &plan.scenes {
-        build.location["scene"] = json!(s.id);
-        stage.paint(build, s.start)?;
-        if s.frames > 1 {
-            stage.paint(build, s.end - 1)?;
-        }
-    }
+    check_boundaries(build, &plan, &assets, &decoded, &stage, full)?;
     stage.clear_decoders();
     let data = json!(plan);
     build.write_plan(&data)?;
@@ -113,6 +209,7 @@ fn run(
     render::movie(
         build,
         &stage,
+        &decoded,
         &plan,
         &assets,
         &snapshot,

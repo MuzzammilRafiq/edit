@@ -10,23 +10,25 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use bytes::Bytes;
 use serde_json::{Value, json};
-use std::{sync::Arc, thread};
-use tokio::sync::watch;
+use std::{collections::VecDeque, thread};
+use tokio::sync::{mpsc, oneshot, watch};
 
-pub type Request = dyn Fn(u8, u64) -> Result<Vec<u8>, String> + Send + Sync;
+pub type Reply = Result<Bytes, String>;
+pub type RequestTx = mpsc::UnboundedSender<(u8, u64, oneshot::Sender<Reply>)>;
 
 #[derive(Clone, Default)]
 struct Revision {
     info: Value,
-    render: Option<Arc<Request>>,
+    render: Option<RequestTx>,
     error: Option<String>,
 }
 
 pub struct Publisher(watch::Sender<Revision>);
 
 impl Publisher {
-    pub fn publish(&self, info: Value, render: Arc<Request>) {
+    pub fn publish(&self, info: Value, render: RequestTx) {
         self.0.send_replace(Revision {
             info,
             render: Some(render),
@@ -68,7 +70,7 @@ async fn upgrade(
 async fn monitor(mut socket: WebSocket, mut rx: watch::Receiver<Revision>) {
     let mut current = rx.borrow_and_update().clone();
     loop {
-        let info = json!({"film": current.info, "error":current.error});
+        let info = json!({"film": current.info, "error": current.error});
         if socket
             .send(Message::Text(info.to_string().into()))
             .await
@@ -76,30 +78,39 @@ async fn monitor(mut socket: WebSocket, mut rx: watch::Receiver<Revision>) {
         {
             return;
         }
+        let mut pending: VecDeque<oneshot::Receiver<Reply>> = VecDeque::with_capacity(8);
         loop {
+            let has_pending = !pending.is_empty();
             tokio::select! {
+                biased;
                 change = rx.changed() => {
                     if change.is_err() { return; }
                     current = rx.borrow_and_update().clone();
+                    pending.clear();
                     break;
                 }
-                message = socket.recv() => {
+                reply = async { pending.front_mut().unwrap().await }, if has_pending => {
+                    pending.pop_front();
+                    let message = match reply {
+                        Ok(Ok(bytes)) => Message::Binary(bytes),
+                        Ok(Err(error)) => Message::Text(json!({"failed": error}).to_string().into()),
+                        Err(_) => return,
+                    };
+                    if socket.send(message).await.is_err() { return; }
+                }
+                message = socket.recv(), if pending.len() < 8 => {
                     let Some(Ok(message)) = message else { return };
                     let Message::Text(text) = message else {
                         if matches!(message, Message::Close(_)) { return; }
                         continue;
                     };
-                    let Ok((revision, kind, index)) = serde_json::from_str::<(u64,u8,u64)>(&text) else { return };
-                    let Some(render) = current.render.clone() else { continue };
+                    let Ok((revision, kind, index)) = serde_json::from_str::<(u64, u8, u64)>(&text) else { return };
+                    let Some(render) = current.render.as_ref() else { continue };
                     if current.info["revision"] != revision { continue; }
                     if kind > 2 || index >= current.info["frames"].as_u64().unwrap_or(0) { return; }
-                    let reply = tokio::task::spawn_blocking(move || render(kind, index)).await;
-                    let message = match reply {
-                        Ok(Ok(bytes)) => Message::Binary(bytes.into()),
-                        Ok(Err(error)) => Message::Text(json!({"failed":error}).to_string().into()),
-                        Err(_) => return,
-                    };
-                    if socket.send(message).await.is_err() { return; }
+                    let (tx, rx_reply) = oneshot::channel();
+                    if render.send((kind, index, tx)).is_err() { return; }
+                    pending.push_back(rx_reply);
                 }
             }
         }

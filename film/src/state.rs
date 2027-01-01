@@ -1,12 +1,14 @@
 use crate::plan::Plan;
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Instant, UNIX_EPOCH},
 };
 
 pub fn read(path: &Path) -> Result<Value> {
@@ -24,8 +26,64 @@ pub fn write(path: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 
+// Cache content hashes for large immutable media assets (>256 KiB) keyed by
+// path, size and mtime. Small source files are always hashed directly.
+const LARGE_ASSET_BYTES: u64 = 256 << 10;
+
+#[derive(Serialize, Deserialize, Clone)]
+struct CachedHash {
+    size: u64,
+    mtime_sec: u64,
+    mtime_nsec: u32,
+    sha256: [u8; 32],
+}
+
+fn stamp(path: &Path) -> Result<(u64, u64, u32)> {
+    let meta = fs::metadata(path).with_context(|| format!("Reading {}", path.display()))?;
+    let dur = meta
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Ok((meta.len(), dur.as_secs(), dur.subsec_nanos()))
+}
+
+fn load_hash_cache() -> BTreeMap<String, CachedHash> {
+    fs::read(".edit/hash-cache.json")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_hash_cache(cache: &BTreeMap<String, CachedHash>) {
+    let dir = Path::new(".edit");
+    if !dir.is_dir() {
+        return;
+    }
+    let tmp = dir.join(format!("hash-cache.{}.tmp", std::process::id()));
+    if let Ok(bytes) = serde_json::to_vec(cache)
+        && fs::write(&tmp, bytes).is_ok()
+    {
+        let _ = fs::rename(tmp, dir.join("hash-cache.json"));
+    }
+}
+
+fn hash_file(path: &Path) -> Result<[u8; 32]> {
+    let mut file = File::open(path).with_context(|| format!("Reading {}", path.display()))?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(hash.finalize().into())
+}
+
 pub struct Snapshot {
     paths: Vec<PathBuf>,
+    large_stamps: BTreeMap<PathBuf, (u64, u64, u32, [u8; 32])>,
     pub fingerprint: String,
 }
 
@@ -33,8 +91,12 @@ impl Snapshot {
     pub fn new(mut paths: Vec<PathBuf>, plan: &Plan) -> Result<Self> {
         paths.sort();
         paths.dedup();
-        let fingerprint = Self::hash(&paths, plan)?;
-        Ok(Self { paths, fingerprint })
+        let (fingerprint, large_stamps) = Self::hash_with_cache(&paths, plan, None)?;
+        Ok(Self {
+            paths,
+            large_stamps,
+            fingerprint,
+        })
     }
 
     pub fn check_timestamps(
@@ -58,32 +120,86 @@ impl Snapshot {
     }
 
     pub fn unchanged(&self, plan: &Plan) -> Result<bool> {
-        Ok(Self::hash(&self.paths, plan)? == self.fingerprint)
+        let (fp, _) = Self::hash_with_cache(&self.paths, plan, Some(&self.large_stamps))?;
+        Ok(fp == self.fingerprint)
     }
 
+    #[cfg(test)]
     fn hash(paths: &[PathBuf], plan: &Plan) -> Result<String> {
+        Ok(Self::hash_with_cache(paths, plan, None)?.0)
+    }
+
+    fn hash_with_cache(
+        paths: &[PathBuf],
+        plan: &Plan,
+        prev_large: Option<&BTreeMap<PathBuf, (u64, u64, u32, [u8; 32])>>,
+    ) -> Result<(String, BTreeMap<PathBuf, (u64, u64, u32, [u8; 32])>)> {
         let mut digest = Sha256::new();
         digest.update(serde_json::to_vec(plan)?);
+        let mut disk_cache = if prev_large.is_none() {
+            Some(load_hash_cache())
+        } else {
+            None
+        };
+        let mut disk_dirty = false;
+        let mut large_stamps = BTreeMap::new();
+
         for path in paths {
             digest.update(serde_json::to_vec(path)?);
-            let mut file =
-                File::open(path).with_context(|| format!("Reading {}", path.display()))?;
-            let mut hash = Sha256::new();
-            let mut buffer = [0; 65536];
-            loop {
-                let count = file.read(&mut buffer)?;
-                if count == 0 {
-                    break;
+            let st = stamp(path)?;
+            let file_hash = if st.0 >= LARGE_ASSET_BYTES {
+                if let Some(&(size, sec, nsec, sha)) =
+                    prev_large.and_then(|m| m.get(path))
+                    && (size, sec, nsec) == st
+                {
+                    sha
+                } else {
+                    let key = path.to_string_lossy().into_owned();
+                    let cached = disk_cache.as_ref().and_then(|c| c.get(&key)).filter(|e| {
+                        (e.size, e.mtime_sec, e.mtime_nsec) == st
+                    });
+                    if let Some(entry) = cached {
+                        entry.sha256
+                    } else {
+                        let sha = hash_file(path)?;
+                        if let Some(c) = disk_cache.as_mut() {
+                            c.insert(
+                                key,
+                                CachedHash {
+                                    size: st.0,
+                                    mtime_sec: st.1,
+                                    mtime_nsec: st.2,
+                                    sha256: sha,
+                                },
+                            );
+                            disk_dirty = true;
+                        }
+                        sha
+                    }
                 }
-                hash.update(&buffer[..count]);
+            } else {
+                hash_file(path)?
+            };
+            if st.0 >= LARGE_ASSET_BYTES {
+                large_stamps.insert(path.clone(), (st.0, st.1, st.2, file_hash));
             }
-            digest.update(hash.finalize());
+            digest.update(file_hash);
         }
-        Ok(digest
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect())
+
+        if disk_dirty
+            && let Some(c) = disk_cache.as_ref()
+        {
+            save_hash_cache(c);
+        }
+
+        Ok((
+            digest
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            large_stamps,
+        ))
     }
 }
 

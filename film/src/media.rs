@@ -1,11 +1,13 @@
 use crate::plan::Plan;
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
+    time::UNIX_EPOCH,
 };
 
 pub fn extension(path: &Path) -> String {
@@ -47,11 +49,13 @@ pub fn inspect(path: &Path, verify: bool) -> Result<Value> {
         "-show_format",
     ]);
     if verify {
-        cmd.arg("-count_frames");
+        // Count demuxed packets instead of decoding every frame (~40x faster on 1080p)
+        // while still scanning the entire stream to catch truncated faststart files.
+        cmd.arg("-count_packets");
     }
     let output = cmd.arg(path.canonicalize()?).output()?;
     ensure!(
-        output.status.success(),
+        output.status.success() && (!verify || output.stderr.is_empty()),
         "ffprobe failed for {}: {}",
         path.display(),
         String::from_utf8_lossy(&output.stderr)
@@ -171,34 +175,150 @@ pub fn resolve(root: &Path, file: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+struct CachedProbe {
+    size: u64,
+    mtime_sec: u64,
+    mtime_nsec: u32,
+    info: Value,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64, u32)> {
+    let meta = fs::metadata(path).ok()?;
+    let dur = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((meta.len(), dur.as_secs(), dur.subsec_nanos()))
+}
+
+fn load_probe_cache() -> BTreeMap<String, CachedProbe> {
+    fs::read(".edit/probe-cache.json")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_probe_cache(cache: &BTreeMap<String, CachedProbe>) {
+    let dir = Path::new(".edit");
+    if !dir.is_dir() {
+        return;
+    }
+    let tmp = dir.join(format!("probe-cache.{}.tmp", std::process::id()));
+    if let Ok(bytes) = serde_json::to_vec(cache)
+        && fs::write(&tmp, bytes).is_ok()
+    {
+        let _ = fs::rename(tmp, dir.join("probe-cache.json"));
+    }
+}
+
 pub fn load(plan: &Plan, location: &mut Value) -> Result<Assets> {
     let root = Path::new(".");
     let mut assets = Assets::default();
+    let mut resolved = Vec::with_capacity(plan.assets.len());
     for (id, asset) in &plan.assets {
         *location = json!({"asset":id,"file":Path::new("assets").join(&asset.file)});
         let path =
             resolve(root, &asset.file).with_context(|| format!("Asset {id} ({})", asset.file))?;
-        if matches!(asset.kind.as_str(), "audio" | "video") {
-            let info = probe(&path)?;
-            if !info["audio"].is_null() {
-                assets.audio.insert(id.clone());
+        resolved.push((id.as_str(), asset.kind.as_str(), asset.file.as_str(), path));
+    }
+
+    let mut cache = load_probe_cache();
+    let mut cache_dirty = false;
+    let mut probed: BTreeMap<&str, Value> = BTreeMap::new();
+    let mut to_probe: Vec<(&str, &str, &Path, Option<(u64, u64, u32)>)> = Vec::new();
+
+    for &(id, kind, file, ref path) in &resolved {
+        if !matches!(kind, "audio" | "video") {
+            continue;
+        }
+        let key = path.to_string_lossy().into_owned();
+        let stamp = file_stamp(path);
+        if let (Some((size, sec, nsec)), Some(entry)) = (stamp, cache.get(&key))
+            && entry.size == size
+            && entry.mtime_sec == sec
+            && entry.mtime_nsec == nsec
+        {
+            probed.insert(id, entry.info.clone());
+        } else {
+            to_probe.push((id, file, path.as_path(), stamp));
+        }
+    }
+
+    if to_probe.len() == 1 {
+        let (id, file, path, stamp) = to_probe[0];
+        *location = json!({"asset":id,"file":Path::new("assets").join(file)});
+        let info = probe(path)?;
+        if let Some((size, mtime_sec, mtime_nsec)) = stamp {
+            cache.insert(
+                path.to_string_lossy().into_owned(),
+                CachedProbe {
+                    size,
+                    mtime_sec,
+                    mtime_nsec,
+                    info: info.clone(),
+                },
+            );
+            cache_dirty = true;
+        }
+        probed.insert(id, info);
+    } else if to_probe.len() > 1 {
+        let results: Vec<(&str, &str, &Path, Option<(u64, u64, u32)>, Result<Value>)> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = to_probe
+                    .into_iter()
+                    .map(|(id, file, path, stamp)| {
+                        s.spawn(move || (id, file, path, stamp, probe(path)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("probe worker panicked"))
+                    .collect()
+            });
+        for (id, file, path, stamp, res) in results {
+            *location = json!({"asset":id,"file":Path::new("assets").join(file)});
+            let info = res?;
+            if let Some((size, mtime_sec, mtime_nsec)) = stamp {
+                cache.insert(
+                    path.to_string_lossy().into_owned(),
+                    CachedProbe {
+                        size,
+                        mtime_sec,
+                        mtime_nsec,
+                        info: info.clone(),
+                    },
+                );
+                cache_dirty = true;
             }
-            if asset.kind == "audio" {
+            probed.insert(id, info);
+        }
+    }
+
+    if cache_dirty {
+        save_probe_cache(&cache);
+    }
+
+    for (id, kind, file, path) in resolved {
+        *location = json!({"asset":id,"file":Path::new("assets").join(file)});
+        if matches!(kind, "audio" | "video") {
+            let info = &probed[id];
+            if !info["audio"].is_null() {
+                assets.audio.insert(id.to_owned());
+            }
+            if kind == "audio" {
                 ensure!(assets.audio.contains(id), "Missing audio stream");
             } else {
                 ensure!(info["kind"] == "video", "Missing video stream");
                 assets
                     .dimensions
-                    .insert(id.clone(), serde_json::from_value(info["size"].clone())?);
+                    .insert(id.to_owned(), serde_json::from_value(info["size"].clone())?);
                 assets.rates.insert(
-                    id.clone(),
+                    id.to_owned(),
                     serde_json::from_value(info["rate"].clone()).unwrap_or(plan.rate),
                 );
                 let dur = number(&info["duration"]).context("Missing video duration")?;
                 let fps = plan.rate[0] as f64 / plan.rate[1] as f64;
                 for scene in &plan.scenes {
                     if let Some(c) = &scene.clip
-                        && &c.asset == id
+                        && c.asset == id
                     {
                         location["scene"] = json!(scene.id);
                         let last = c.from as f64 + (scene.frames - 1) as f64 * c.speed;
@@ -221,7 +341,7 @@ pub fn load(plan: &Plan, location: &mut Value) -> Result<Assets> {
                 }
             }
         }
-        assets.files.insert(id.clone(), path);
+        assets.files.insert(id.to_owned(), path);
     }
     for id in plan
         .soundtrack

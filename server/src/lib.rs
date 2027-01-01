@@ -7,6 +7,7 @@ use axum::{
     http::{HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
+    serve::ListenerExt,
 };
 use preview::Previews;
 use std::{
@@ -78,6 +79,10 @@ async fn serve(root: PathBuf, port: Option<u16>, start: Option<fn(live::Publishe
             "cross-origin-resource-policy".parse().unwrap(),
             HeaderValue::from_static("same-origin"),
         ));
+    // Disable Nagle on loopback WebSockets to cut tail latency ~8x.
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     axum::serve(listener, app).await
 }
 

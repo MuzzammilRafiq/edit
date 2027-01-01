@@ -28,6 +28,9 @@ export accepts --require-previewed, which refuses if the film changed since its 
 ";
 
 fn main() -> Result<ExitCode> {
+    if let Some(capture) = env::var_os("EDIT_RUSTC_CAPTURE") {
+        return compile::rustc_wrapper(capture.as_ref());
+    }
     let mut args = env::args().skip(1);
     let mode = args.next().unwrap_or_else(|| "help".into());
     let args = args.collect::<Vec<_>>();

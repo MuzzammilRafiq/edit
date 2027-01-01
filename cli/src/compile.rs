@@ -1,10 +1,12 @@
 //! Build a project with Cargo, then run a private copy of its program.
 //! A later build replaces Cargo's copy, so concurrent renders never share one.
+//! Live sessions capture the leaf rustc invocation and replay it directly for
+//! source-only edits to bypass Cargo overhead.
 use anyhow::{Context, Result, bail, ensure};
 use edit_film::host::{Build, Job, Options, read};
 use serde_json::{Value, json};
 use std::{
-    fs,
+    env, fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
@@ -18,6 +20,77 @@ pub fn launch(build: &mut Build, options: Options) -> Result<ExitCode> {
     let result = compile_and_run(build, options, &dir);
     let _ = fs::remove_dir_all(dir);
     result
+}
+
+/// Transparent RUSTC_WRAPPER that captures the leaf binary's rustc command for live replay.
+pub fn rustc_wrapper(capture_path: &Path) -> Result<ExitCode> {
+    let mut args = env::args_os().skip(1);
+    let rustc = args.next().context("Missing rustc path")?;
+    let rustc_args: Vec<String> = args
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+
+    let target_dir = env::var_os("EDIT_RUSTC_DIR").map(PathBuf::from);
+    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .and_then(|p| p.canonicalize().ok().or(Some(p)));
+    let is_bin = rustc_args.iter().any(|a| a == "--crate-type=bin")
+        || rustc_args
+            .windows(2)
+            .any(|w| w[0] == "--crate-type" && w[1] == "bin");
+    let is_build_script = rustc_args.iter().any(|a| a == "--crate-name=build_script_build")
+        || rustc_args
+            .windows(2)
+            .any(|w| w[0] == "--crate-name" && w[1] == "build_script_build");
+
+    if is_bin && !is_build_script && target_dir.is_some() && target_dir == manifest_dir {
+        let env_pairs: Vec<(String, String)> = env::vars()
+            .filter(|(k, _)| {
+                k != "RUSTC_WRAPPER"
+                    && k != "EDIT_RUSTC_CAPTURE"
+                    && k != "EDIT_RUSTC_DIR"
+                    && k != "CARGO_MAKEFLAGS"
+                    && (k.starts_with("CARGO")
+                        || k.starts_with("RUST")
+                        || k == "OUT_DIR"
+                        || k == "PATH"
+                        || k == "DYLD_FALLBACK_LIBRARY_PATH"
+                        || k == "DYLD_LIBRARY_PATH"
+                        || k == "LD_LIBRARY_PATH"
+                        || k == "PKG_CONFIG_PATH")
+            })
+            .collect();
+        let captured = json!({
+            "rustc": rustc.to_string_lossy(),
+            "args": rustc_args,
+            "cwd": env::current_dir()?.to_string_lossy(),
+            "env": env_pairs,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&captured) {
+            let tmp = capture_path.with_extension(format!("{}.tmp", std::process::id()));
+            if fs::write(&tmp, bytes).is_ok() {
+                let _ = fs::rename(tmp, capture_path);
+            }
+        }
+    }
+
+    let status = Command::new(&rustc)
+        .args(&rustc_args)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("EDIT_RUSTC_CAPTURE")
+        .env_remove("EDIT_RUSTC_DIR")
+        .status()?;
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+#[derive(Clone)]
+pub struct DirectRustc {
+    rustc: String,
+    args: Vec<String>,
+    cwd: PathBuf,
+    env: Vec<(String, String)>,
+    name: String,
+    generated: Vec<PathBuf>,
 }
 
 /// Rustup installs are often missing from the PATH that an agent's shell sees.
@@ -51,18 +124,201 @@ fn sources(file: &Path) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
+fn finish_job(
+    build: &mut Build,
+    options: Options,
+    dir: &Path,
+    program: &Path,
+    name: String,
+    manifest: PathBuf,
+    generated: Vec<PathBuf>,
+    started: std::time::SystemTime,
+) -> Result<Command> {
+    let mut paths = sources(&program.with_extension("d"))?;
+    paths.retain(|path| path.is_file());
+    paths.extend([manifest.with_file_name("Cargo.lock"), manifest]);
+    let private = dir.join("film");
+    fs::copy(program, &private)?;
+    build.report["film"] = json!(name);
+    build.complete(None);
+
+    let request = dir.join("request.json");
+    let job = Job {
+        report: build.report.clone(),
+        paths,
+        generated,
+        options,
+        started,
+    };
+    fs::write(&request, serde_json::to_vec(&job)?)?;
+    let mut command = Command::new(private.canonicalize()?);
+    command.arg(request);
+    Ok(command)
+}
+
+/// Replay captured leaf rustc invocation directly (skipping Cargo startup overhead).
+/// Returns Ok(Ok(cmd)) on success, Ok(Err(diag)) on a normal Rust compile error,
+/// or Err(()) when caller should fall back to full `cargo rustc`.
+pub fn prepare_direct(
+    cached: &DirectRustc,
+    build: &mut Build,
+    options: Options,
+    dir: &Path,
+) -> std::result::Result<Result<Command>, ()> {
+    let started = std::time::SystemTime::now();
+    let private = dir.join("film");
+    let mut args = Vec::with_capacity(cached.args.len() + 4);
+    let mut skip_next = false;
+    let mut has_json_err = false;
+    for a in &cached.args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--out-dir" || a == "-o" {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with("--out-dir=") || a.starts_with("-o=") {
+            continue;
+        }
+        if a.starts_with("--emit=") {
+            args.push("--emit=link".into());
+            continue;
+        }
+        if a.starts_with("--error-format=") {
+            has_json_err = true;
+            args.push("--error-format=json".into());
+            continue;
+        }
+        args.push(a.clone());
+    }
+    if !has_json_err {
+        args.push("--error-format=json".into());
+    }
+    args.push("-o".into());
+    args.push(private.to_string_lossy().into_owned());
+
+    let mut cmd = Command::new(&cached.rustc);
+    cmd.args(&args)
+        .current_dir(&cached.cwd)
+        .env_clear()
+        .envs(cached.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let Ok(output) = cmd.output() else {
+        return Err(());
+    };
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut diagnostics = String::new();
+    let mut saw_error_json = false;
+    for line in stderr.lines() {
+        if let Ok(detail) = serde_json::from_str::<Value>(line) {
+            let text = detail["rendered"].as_str().unwrap_or_default();
+            if detail["level"] == "error" {
+                saw_error_json = true;
+                diagnostics.push_str(text);
+            } else if !text.is_empty() {
+                eprint!("{text}");
+            }
+        }
+    }
+
+    if !output.status.success() {
+        if saw_error_json && !diagnostics.is_empty() {
+            return Ok(Err(anyhow::anyhow!("{diagnostics}")));
+        }
+        // Unexpected rustc/environment failure (e.g. missing dep rlib) -> fall back to Cargo.
+        return Err(());
+    }
+
+    if !private.is_file() {
+        return Err(());
+    }
+
+    build.report["film"] = json!(cached.name);
+    build.complete(None);
+    let request = dir.join("request.json");
+    let job = Job {
+        report: build.report.clone(),
+        paths: Vec::new(),
+        generated: cached.generated.clone(),
+        options,
+        started,
+    };
+    let res = (|| -> Result<Command> {
+        fs::write(&request, serde_json::to_vec(&job)?)?;
+        let mut command = Command::new(private.canonicalize()?);
+        command.arg(request);
+        Ok(command)
+    })();
+    Ok(res)
+}
+
 pub fn prepare(build: &mut Build, options: Options, dir: &Path) -> Result<Command> {
+    // Also capture leaf rustc args during check/preview/export so subsequent `edit play`
+    // sessions hit DirectRustc on the very first live edit.
+    let (cmd, _) = prepare_with_capture(build, options, dir, true)?;
+    Ok(cmd)
+}
+
+pub fn load_captured(dir: &Path, name: &str) -> Option<DirectRustc> {
+    let bytes = fs::read(dir.join("rustc-capture.json")).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    let rustc = v["rustc"].as_str()?.to_owned();
+    let args = v["args"]
+        .as_array()?
+        .iter()
+        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+        .collect::<Vec<_>>();
+    let cwd = PathBuf::from(v["cwd"].as_str()?);
+    let env = v["env"]
+        .as_array()?
+        .iter()
+        .filter_map(|pair| {
+            let a = pair.as_array()?;
+            Some((a.first()?.as_str()?.to_owned(), a.get(1)?.as_str()?.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    Some(DirectRustc {
+        rustc,
+        args,
+        cwd,
+        env,
+        name: name.to_owned(),
+        generated: Vec::new(),
+    })
+}
+
+pub fn prepare_with_capture(
+    build: &mut Build,
+    options: Options,
+    dir: &Path,
+    capture_direct: bool,
+) -> Result<(Command, Option<DirectRustc>)> {
     let started = std::time::SystemTime::now();
     let manifest = Path::new("Cargo.toml").canonicalize()?;
-    let mut child = cargo()
-        // Cargo can reuse a same-named workspace binary from a different
-        // folder in the shared build directory. Give only the final crate a
-        // project-specific fingerprint, leaving dependencies shareable.
-        .env(
-            "CARGO_BUILD_BUILD_DIR",
-            std::env::var_os("CARGO_BUILD_BUILD_DIR")
-                .unwrap_or_else(|| "{cargo-cache-home}/edit".into()),
-        )
+    let manifest_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+    let capture_file = build.dir.join("rustc-capture.json");
+
+    let mut cmd = cargo();
+    cmd.env(
+        "CARGO_BUILD_BUILD_DIR",
+        std::env::var_os("CARGO_BUILD_BUILD_DIR")
+            .unwrap_or_else(|| "{cargo-cache-home}/edit".into()),
+    );
+    if capture_direct
+        && let Ok(exe) = env::current_exe()
+    {
+        cmd.env("RUSTC_WRAPPER", exe)
+            .env("EDIT_RUSTC_CAPTURE", &capture_file)
+            .env("EDIT_RUSTC_DIR", manifest_dir);
+    }
+
+    let mut child = cmd
         .args(["rustc", "--message-format=json", "--"])
         .arg(format!("-Cmetadata={}", manifest.display()))
         .stdin(Stdio::null())
@@ -138,28 +394,52 @@ pub fn prepare(build: &mut Build, options: Options, dir: &Path) -> Result<Comman
         programs.len()
     );
     let (program, name) = programs.remove(0);
-    let mut paths = sources(&program.with_extension("d"))?;
-    // Cargo also lists directory and absent-file watches from build scripts.
-    // The generated files actually included in the binary are hashed below.
-    paths.retain(|path| path.is_file());
-    paths.extend([manifest.with_file_name("Cargo.lock"), manifest]);
-    let private = dir.join("film");
-    fs::copy(&program, &private)?;
-    build.report["film"] = json!(name);
-    build.complete(None);
 
-    let request = dir.join("request.json");
-    let job = Job {
-        report: build.report.clone(),
-        paths,
-        generated,
-        options,
-        started,
+    let direct = if capture_direct
+        && let Ok(bytes) = fs::read(&capture_file)
+        && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+    {
+        let rustc = v["rustc"].as_str().map(ToOwned::to_owned);
+        let args = v["args"].as_array().map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                .collect::<Vec<_>>()
+        });
+        let cwd = v["cwd"].as_str().map(PathBuf::from);
+        let env = v["env"].as_array().map(|arr| {
+            arr.iter()
+                .filter_map(|pair| {
+                    let a = pair.as_array()?;
+                    Some((a.first()?.as_str()?.to_owned(), a.get(1)?.as_str()?.to_owned()))
+                })
+                .collect::<Vec<_>>()
+        });
+        match (rustc, args, cwd, env) {
+            (Some(rustc), Some(args), Some(cwd), Some(env)) => Some(DirectRustc {
+                rustc,
+                args,
+                cwd,
+                env,
+                name: name.clone(),
+                generated: generated.clone(),
+            }),
+            _ => None,
+        }
+    } else {
+        None
     };
-    fs::write(&request, serde_json::to_vec(&job)?)?;
-    let mut command = Command::new(private.canonicalize()?);
-    command.arg(request);
-    Ok(command)
+
+    let command = finish_job(
+        build,
+        options,
+        dir,
+        &program,
+        name,
+        manifest,
+        generated,
+        started,
+    )?;
+    Ok((command, direct))
 }
 
 fn compile_and_run(build: &mut Build, options: Options, dir: &Path) -> Result<ExitCode> {

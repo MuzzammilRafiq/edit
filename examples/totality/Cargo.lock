@@ -211,8 +211,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cairo-rs",
+ "cc",
  "chrono",
  "edit-engine",
+ "libc",
+ "pkg-config",
  "resvg",
  "serde",
  "serde_json",

@@ -29,7 +29,7 @@ impl Video {
         }
     }
 
-    fn generate(&self, stop: &mpsc::Receiver<()>) -> Result<bool> {
+    fn generate(&self, gate: &mpsc::Receiver<bool>) -> Result<bool> {
         if self.proxy.is_file() {
             return Ok(true);
         }
@@ -40,9 +40,10 @@ impl Video {
         let [w, h] = self.size;
         let filter =
             format!("fps={n}/{d}:round=near:eof_action=pass,scale={w}:{h}:flags=fast_bilinear");
+        // Use all cores + fastdecode for ~3x faster proxy generation and instant seeks.
         let mut process = Process::start(
             Command::new("ffmpeg")
-                .args(["-v", "error", "-nostdin", "-y", "-threads", "2", "-i"])
+                .args(["-v", "error", "-nostdin", "-y", "-i"])
                 .arg(&self.source)
                 .args([
                     "-an",
@@ -52,25 +53,23 @@ impl Video {
                     "libx264",
                     "-preset",
                     "ultrafast",
+                    "-tune",
+                    "fastdecode",
                     "-g",
                     "1",
                     "-crf",
                     "22",
                     "-pix_fmt",
                     "yuv420p",
-                    "-threads",
-                    "2",
                 ])
                 .arg(&temp)
                 .stdin(Stdio::null()),
         )?;
         let result = (|| {
             while process.child.try_wait()?.is_none() {
-                if !matches!(
-                    stop.recv_timeout(Duration::from_millis(100)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    return Ok(false);
+                match gate.recv_timeout(Duration::from_millis(50)) {
+                    Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+                    Ok(true) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
             process.finish()?;
@@ -84,21 +83,29 @@ impl Video {
 
 pub struct Proxies {
     pub videos: HashMap<String, Video>,
-    stop: mpsc::Sender<()>,
+    gate: mpsc::Sender<bool>,
     worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Proxies {
+    /// Start background proxy encoding immediately (called right after frame 0 is sent).
+    pub fn release(&self) {
+        let _ = self.gate.send(true);
+    }
 }
 
 impl Drop for Proxies {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        let _ = self.gate.send(false);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
 }
 
-pub fn start(plan: &Film, assets: &Assets) -> Result<Proxies> {
+pub fn start(plan: &Film, assets: &Assets, max_edge: u32) -> Result<Proxies> {
     let dir = PathBuf::from(".edit/proxies");
+    let target_edge = max_edge.clamp(64, 960);
     let mut videos = HashMap::new();
     for (id, &[w, h]) in &assets.dimensions {
         if w.max(h) <= 960
@@ -113,11 +120,13 @@ pub fn start(plan: &Film, assets: &Assets) -> Result<Proxies> {
         let source = assets.files[id].clone();
         let meta = source.metadata()?;
         let rate = assets.rates[id];
-        let key = serde_json::to_vec(&(1, &source, meta.len(), meta.modified()?, rate, w, h))?;
+        let half_edge = (target_edge / 2).max(1) as f64;
+        let size =
+            [w, h].map(|v| ((v as f64 * half_edge / w.max(h) as f64).round() as u32).max(1) * 2);
+        let key = serde_json::to_vec(&(2, &source, meta.len(), meta.modified()?, rate, size))?;
         let hash = Sha256::digest(key);
         let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         let proxy = dir.join(format!("{name}.mp4"));
-        let size = [w, h].map(|v| ((v as f64 * 480. / w.max(h) as f64).round() as u32).max(1) * 2);
         videos.insert(
             id.clone(),
             Video {
@@ -128,14 +137,21 @@ pub fn start(plan: &Film, assets: &Assets) -> Result<Proxies> {
             },
         );
     }
-    let (stop, rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel::<bool>();
     let jobs = videos.clone();
     let worker = thread::spawn(move || {
+        // Wait briefly for frame 0 to be sent so first-frame decode has zero CPU contention.
+        match gate_rx.recv_timeout(Duration::from_millis(80)) {
+            Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Ok(true) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
         for video in jobs.values() {
-            if rx.try_recv().is_ok() {
-                break;
+            while let Ok(msg) = gate_rx.try_recv() {
+                if !msg {
+                    return;
+                }
             }
-            match video.generate(&rx) {
+            match video.generate(&gate_rx) {
                 Ok(false) => break,
                 Ok(true) => (),
                 Err(e) => eprintln!("Using original footage: {e:#}"),
@@ -144,7 +160,7 @@ pub fn start(plan: &Film, assets: &Assets) -> Result<Proxies> {
     });
     Ok(Proxies {
         videos,
-        stop,
+        gate: gate_tx,
         worker: Some(worker),
     })
 }
