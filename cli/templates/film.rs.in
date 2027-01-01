@@ -1,0 +1,9 @@
+use edit_film::{Film, Scene};
+
+#[path = "scenes/opening.rs"]
+mod opening;
+
+pub fn film() -> Film {
+    Film::new([1920, 1080], [24, 1])
+        .scene(Scene::new("opening", 72).draw(opening::draw))
+}

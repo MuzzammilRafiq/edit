@@ -43,7 +43,7 @@ async fn main() -> std::io::Result<()> {
         .with_state(previews)
         .fallback_service(ServeDir::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../web/dist"
+            "/../build/web"
         )))
         .layer(SetResponseHeaderLayer::overriding(
             "cross-origin-resource-policy".parse().unwrap(),

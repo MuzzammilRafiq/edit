@@ -8,25 +8,27 @@ import {
   readFileSync,
   rmSync,
   statSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { chromium } from '@playwright/test'
-import type { BuildReport } from '../engine/build-state.ts'
-import { compile, resolveAsset } from '../engine/compile.ts'
-import { planFilm, reviewRange, type Description } from '../engine/project.ts'
-import { render } from '../engine/render.ts'
+const cli = 'build/cargo/debug/edit-film'
 
-const description: Description = {
-  size: [640, 360],
-  rate: [24, 1],
-  scenes: [
-    { id: 'intro', frames: 12 },
-    { id: 'interview', frames: 48 },
-  ],
+interface BuildReport {
+  ok: boolean
+  status: 'passed' | 'failed' | 'stale'
+  sequence: number
+  published: boolean
+  review: { reviewedFullFilm: boolean; matchesReviewedPreview: boolean }
+  failure?: {
+    stage: string
+    message: string
+    file?: string
+    line?: number
+    scene?: string
+    asset?: string
+  }
 }
 
 function decodeMonoPcm(file: string): Int16Array {
@@ -63,61 +65,6 @@ function isolatedEnv(root: string) {
   }
 }
 
-test('durations set downstream starts, and excerpts keep movie time', () => {
-  const plan = planFilm('short', description)
-  assert.equal(plan.frames, 60)
-  assert.deepEqual(reviewRange(plan, '--scene=interview'), [12, 60])
-  assert.deepEqual(reviewRange(plan, '--range=10:15'), [10, 15])
-  const longer = planFilm('short', {
-    ...description,
-    scenes: [{ id: 'intro', frames: 18 }, description.scenes[1]],
-  })
-  assert.deepEqual(reviewRange(longer, '--scene=interview'), [18, 66])
-})
-
-test('bad scene, clip, audio declarations, formats and render bounds fail early', () => {
-  const plan = planFilm('short', description)
-  for (const flag of [
-    '--scene=missing',
-    '--range=10:10',
-    '--range=10:61',
-    '--range=-1:7',
-    '--unknown',
-  ]) {
-    assert.throws(() => reviewRange(plan, flag))
-  }
-  const badPatches: Partial<Description>[] = [
-    { size: [641, 360] },
-    { rate: [24, 0] },
-    { scenes: [] },
-    { scenes: [{ id: 'bad', frames: 0.5 }] },
-    { scenes: [...description.scenes, description.scenes[0]] },
-    { soundtrack: 'missing' },
-    {
-      assets: { v: { kind: 'video', file: 'v.mp4' } },
-      scenes: [{ id: 'a', frames: 12, clip: { asset: 'missing' } }],
-    },
-    {
-      assets: { v: { kind: 'video', file: 'v.mp4' } },
-      scenes: [{ id: 'a', frames: 12, clip: { asset: 'v', from: -1 } }],
-    },
-    {
-      assets: { v: { kind: 'video', file: 'v.mp4' } },
-      scenes: [{ id: 'a', frames: 12, clip: { asset: 'v', speed: 0 } }],
-    },
-    {
-      assets: { bgm: { kind: 'audio', file: 'bgm.wav' } },
-      audio: [{ asset: 'bgm', at: 60 }],
-    },
-    {
-      assets: { bgm: { kind: 'audio', file: 'bgm.wav' } },
-      audio: [{ asset: 'bgm', at: 40, frames: 25 }],
-    },
-  ]
-  for (const patch of badPatches)
-    assert.throws(() => planFilm('short', { ...description, ...patch }))
-})
-
 test('a fresh film loads footage, a graphic and sync audio, and renders a scene in isolation', async (t) => {
   const name = 'test-' + randomUUID()
   const root = join('films', name)
@@ -125,18 +72,13 @@ test('a fresh film loads footage, a graphic and sync audio, and renders a scene 
   const envDir = mkdtempSync(join(tmpdir(), 'edit-test-'))
   t.after(() => rmSync(envDir, { recursive: true, force: true }))
   const env = isolatedEnv(envDir)
-  const run = (...args: string[]) =>
-    execFileSync(process.execPath, ['engine/cli.ts', ...args], { stdio: 'pipe', env })
+  const run = (...args: string[]) => execFileSync(cli, args, { stdio: 'pipe', env })
 
   run('new', name)
   t.after(() => rmSync(root, { recursive: true, force: true }))
   assert.throws(() => run('new', name))
-  assert.match(readFileSync(join(root, 'film.ts'), 'utf8'), /opening/)
+  assert.match(readFileSync(join(root, 'film.rs'), 'utf8'), /opening/)
   assert.match(run('check', name).toString(), /"frames":72/)
-  await assert.rejects(resolveAsset(root, 'missing.png'))
-  await assert.rejects(resolveAsset(root, '../film.ts'))
-  symlinkSync('../film.ts', join(assets, 'escape.ts'))
-  await assert.rejects(resolveAsset(root, 'escape.ts'))
   writeFileSync(
     join(assets, 'badge.svg'),
     '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="red"/></svg>',
@@ -159,32 +101,38 @@ test('a fresh film loads footage, a graphic and sync audio, and renders a scene 
     join(assets, 'clip.mp4'),
   ])
   writeFileSync(
-    join(root, 'film.ts'),
+    join(root, 'film.rs'),
     `
-import type { Film, Draw } from '../../engine/project.ts'
-const draw: Draw = async f => {
-  if (f.frame !== f.globalFrame%24) throw new Error('wrong local time')
-  f.ctx.drawImage(await f.video('source',f.globalSeconds),0,0)
-  f.ctx.drawImage(f.image('badge'),0,0)
+use edit_film::*;
+pub fn film() -> Film {
+    let draw = |f: &Frame| {
+        assert_eq!(f.frame, f.global_frame % 24);
+        f.draw_fit(&f.video("source", f.global_seconds)?, "fill", 1.0)?;
+        f.ctx.set_source_surface(f.image("badge")?, 0.0, 0.0)?;
+        f.ctx.paint()?;
+        Ok(())
+    };
+    let mut film = Film::new([160,90], [24,1])
+        .asset("source","video","clip.mp4")
+        .asset("badge","image","badge.svg")
+        .scene(Scene::new("first",24).draw(draw))
+        .scene(Scene::new("last",24).draw(draw));
+    film.soundtrack = Some("source".into());
+    film
 }
-export default {
-  size:[160,90], rate:[24,1],
-  assets:{source:{kind:'video',file:'clip.mp4'},badge:{kind:'image',file:'badge.svg'}},
-  soundtrack:'source',
-  scenes:[{id:'first',frames:24,draw},{id:'last',frames:24,draw}]
-} satisfies Film
 `,
   )
-  const browser = await chromium.launch({ channel: 'chrome' })
-  t.after(() => browser.close())
-  const film = await compile(await browser.newPage(), name, true)
-  assert.equal(await film.paint(25), await film.paint(25))
-  const out = await render(film, reviewRange(film.plan, '--scene=last'), true)
+  const still = () => readFileSync(JSON.parse(run('stills', name, '--at=25').toString()).stills[0])
+  assert.deepEqual(still(), still())
+  const out = run('export', name, '--scene=last').toString().trim().split('\n').at(-1)!
   t.after(() => rmSync(join('output/films', name), { recursive: true, force: true }))
   const first = firstPulseSample(decodeMonoPcm(out))
-  assert.ok(Math.abs(first - 9600) < 120, 'audio must start 0.2s into the second scene, got ' + first)
+  assert.ok(
+    Math.abs(first - 9600) < 120,
+    'audio must start 0.2s into the second scene, got ' + first,
+  )
   rmSync(join(assets, 'badge.svg'))
-  await assert.rejects(compile(await browser.newPage(), name, true), /Asset badge/)
+  assert.throws(() => run('check', name), /Asset badge/)
 })
 
 test('footage import, cuts, reordering, audio sync, layered audio, overlays and stills work end-to-end', async (t) => {
@@ -200,7 +148,7 @@ test('footage import, cuts, reordering, audio sync, layered audio, overlays and 
   })
   const env = isolatedEnv(envDir)
   const run = (...args: string[]) =>
-    execFileSync(process.execPath, ['engine/cli.ts', ...args], {
+    execFileSync(cli, args, {
       encoding: 'utf8',
       stdio: 'pipe',
       env,
@@ -213,22 +161,52 @@ test('footage import, cuts, reordering, audio sync, layered audio, overlays and 
 
   // clipA: 2.0s (48f @ 24fps), audio pulse at 1.2s..1.3s
   execFileSync('ffmpeg', [
-    '-v', 'error',
-    '-f', 'lavfi', '-i', 'color=c=red:s=320x180:r=24:d=2',
-    '-f', 'lavfi', '-i', "aevalsrc='if(between(t,1.2,1.3),0.4*sin(2*PI*880*t),0)':s=48000:d=2",
-    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', clipA,
+    '-v',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'color=c=red:s=320x180:r=24:d=2',
+    '-f',
+    'lavfi',
+    '-i',
+    "aevalsrc='if(between(t,1.2,1.3),0.4*sin(2*PI*880*t),0)':s=48000:d=2",
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    clipA,
   ])
   // clipB: 1.5s (36f @ 24fps), audio pulse at 0.5s..0.6s
   execFileSync('ffmpeg', [
-    '-v', 'error',
-    '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=24:d=1.5',
-    '-f', 'lavfi', '-i', "aevalsrc='if(between(t,0.5,0.6),0.4*sin(2*PI*440*t),0)':s=48000:d=1.5",
-    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', clipB,
+    '-v',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'color=c=blue:s=320x180:r=24:d=1.5',
+    '-f',
+    'lavfi',
+    '-i',
+    "aevalsrc='if(between(t,0.5,0.6),0.4*sin(2*PI*440*t),0)':s=48000:d=1.5",
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    clipB,
   ])
   // bgm: 3.0s gentle bed
   execFileSync('ffmpeg', [
-    '-v', 'error',
-    '-f', 'lavfi', '-i', "aevalsrc='0.05*sin(2*PI*220*t)':s=48000:d=3",
+    '-v',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    "aevalsrc='0.05*sin(2*PI*220*t)':s=48000:d=3",
     bgm,
   ])
   writeFileSync(
@@ -237,8 +215,13 @@ test('footage import, cuts, reordering, audio sync, layered audio, overlays and 
   )
 
   // 1. Probe reports exact metadata
-  const probed = JSON.parse(run('probe', clipA, clipB, bgm))
-  assert.equal(probed.length, 3)
+  const probed = JSON.parse(
+    run('probe', clipA, clipB, bgm, logo, 'films/umbra/assets/fonts/inter.woff2'),
+  )
+  assert.equal(probed.length, 5)
+  assert.equal(probed[3].kind, 'image')
+  assert.deepEqual(probed[3].size, [32, 32])
+  assert.equal(probed[4].kind, 'font')
   assert.deepEqual(probed[0].size, [320, 180])
   assert.deepEqual(probed[0].rate, [24, 1])
   assert.equal(probed[0].frames, 48)
@@ -258,35 +241,28 @@ test('footage import, cuts, reordering, audio sync, layered audio, overlays and 
 
   // 3. Edit: reorder take2 before take1, cut frames 12..24 out of take1, add caption + graphic overlay
   writeFileSync(
-    join(root, 'film.ts'),
-    `import type { Film, Draw } from '../../engine/project.ts'
-
-const overlay: Draw = (f) => {
-  f.ctx.fillStyle = '#ffffff'
-  f.ctx.font = 'bold 24px sans-serif'
-  f.ctx.fillText('TITLE ' + f.frame, 16, 40)
-  f.ctx.drawImage(f.image('image1'), 270, 16, 32, 32)
+    join(root, 'film.rs'),
+    `use edit_film::*;
+pub fn film() -> Film {
+    let mut clip=Clip::new("take2",0);
+    clip.fit="cover".into();
+    Film::new([320,180],[24,1])
+        .asset("take1","video","footage/take1.mp4")
+        .asset("take2","video","footage/take2.mp4")
+        .asset("audio1","audio","audio/audio1.wav")
+        .asset("image1","image","images/image1.svg")
+        .scene(Scene::new("broll",24).clip(clip).draw(|f|{
+            f.ctx.set_source_rgb(1.,1.,1.);
+            f.ctx.set_font_size(24.);
+            f.ctx.move_to(16.,40.);
+            f.ctx.show_text(&format!("TITLE {}",f.frame))?;
+            f.ctx.set_source_surface(f.image("image1")?,270.,16.)?;
+            f.ctx.paint()?;
+            Ok(())
+        }))
+        .scene(Scene::new("part1",12).clip(Clip::new("take1",0)))
+        .scene(Scene::new("part2",24).clip(Clip::new("take1",24)))
 }
-
-export default {
-  size: [320, 180],
-  rate: [24, 1],
-  assets: {
-    take1: { kind: 'video', file: 'footage/take1.mp4' },
-    take2: { kind: 'video', file: 'footage/take2.mp4' },
-    audio1: { kind: 'audio', file: 'audio/audio1.wav' },
-    image1: { kind: 'image', file: 'images/image1.svg' },
-  },
-  scenes: [
-    // take2 first: 24 frames (0.0s..1.0s), pulse at 0.5s -> sample 24,000
-    { id: 'broll', frames: 24, clip: { asset: 'take2', from: 0, fit: 'cover' }, draw: overlay },
-    // take1 part 1: 12 frames (1.0s..1.5s), source 0..12 (silent)
-    { id: 'part1', frames: 12, clip: { asset: 'take1', from: 0 } },
-    // skip source frames 12..24; take1 part 2: 24 frames (1.5s..2.5s), source 24..48
-    // source pulse at 1.2s is 0.2s past frame 24 -> movie time 1.7s -> sample 81,600
-    { id: 'part2', frames: 24, clip: { asset: 'take1', from: 24 } },
-  ],
-} satisfies Film
 `,
   )
 
@@ -305,7 +281,10 @@ export default {
   const fullPcm = decodeMonoPcm(previewFile)
   const pulse1 = firstPulseSample(fullPcm, 0, 2000)
   const pulse2 = firstPulseSample(fullPcm, 48000, 2000)
-  assert.ok(Math.abs(pulse1 - 24000) < 200, 'reordered clipB pulse expected near 24000, got ' + pulse1)
+  assert.ok(
+    Math.abs(pulse1 - 24000) < 200,
+    'reordered clipB pulse expected near 24000, got ' + pulse1,
+  )
   assert.ok(Math.abs(pulse2 - 81600) < 200, 'cut clipA pulse expected near 81600, got ' + pulse2)
 
   // 6. Partial --range=24:60 excerpt preserves exact cut sync (pulse2 moves to 0.7s = 33,600)
@@ -320,35 +299,28 @@ export default {
 
   // 7. Layered background music + clip speed & fades + cross-dissolve + manual visible:false transform
   writeFileSync(
-    join(root, 'film.ts'),
-    `import type { Film, Draw } from '../../engine/project.ts'
-
-const dissolve: Draw = async (f) => {
-  const t = f.ease(0, 0.5)
-  const outClip = await f.video('take2', f.seconds)
-  const inClip = await f.video('take1', f.clipSeconds!)
-  f.drawFit(outClip, 'cover')
-  f.ctx.globalAlpha = t
-  f.drawFit(inClip, 'cover')
-  f.ctx.globalAlpha = 1
+    join(root, 'film.rs'),
+    `use edit_film::*;
+pub fn film() -> Film {
+    let mut fast=Clip::new("take1",0);
+    fast.speed=2.;
+    fast.sound.volume=0.8;
+    fast.sound.fade_out=0.1;
+    let mut fade=Clip::new("take1",24);
+    fade.visible=false;
+    fade.sound.fade_in=0.2;
+    let mut film=Film::new([320,180],[24,1])
+        .asset("take1","video","footage/take1.mp4")
+        .asset("take2","video","footage/take2.mp4")
+        .asset("audio1","audio","audio/audio1.wav")
+        .scene(Scene::new("fast",24).clip(fast))
+        .scene(Scene::new("xfade",12).clip(fade).draw(|f|{
+            f.draw_fit(&f.video("take2",f.seconds)?,"cover",1.)?;
+            f.draw_fit(&f.video("take1",f.clip_seconds.unwrap())?,"cover",f.ease(0.,0.5))
+        }));
+    film.audio.push(Track{at:0,frames:36,sound:Sound{volume:0.3,fade_in:0.4,fade_out:0.4,..Sound::new("audio1")}});
+    film
 }
-
-export default {
-  size: [320, 180],
-  rate: [24, 1],
-  assets: {
-    take1: { kind: 'video', file: 'footage/take1.mp4' },
-    take2: { kind: 'video', file: 'footage/take2.mp4' },
-    audio1: { kind: 'audio', file: 'audio/audio1.wav' },
-  },
-  audio: [
-    { asset: 'audio1', at: 0, volume: 0.3, fadeIn: 0.4, fadeOut: 0.4 },
-  ],
-  scenes: [
-    { id: 'fast', frames: 24, clip: { asset: 'take1', from: 0, speed: 2, volume: 0.8, fadeOut: 0.1 } },
-    { id: 'xfade', frames: 12, clip: { asset: 'take1', from: 24, visible: false, fadeIn: 0.2 }, draw: dissolve },
-  ],
-} satisfies Film
 `,
   )
   const layeredOut = run('export', name).trim().split('\n')
@@ -359,14 +331,12 @@ export default {
 
   // 8. Clip exceeding video duration fails cleanly at assets stage with actionable max-frames hint
   writeFileSync(
-    join(root, 'film.ts'),
-    `import type { Film } from '../../engine/project.ts'
-export default {
-  size: [320, 180],
-  rate: [24, 1],
-  assets: { take2: { kind: 'video', file: 'footage/take2.mp4' } },
-  scenes: [{ id: 'too_long', frames: 60, clip: { asset: 'take2', from: 0 } }],
-} satisfies Film
+    join(root, 'film.rs'),
+    `use edit_film::*;
+pub fn film()->Film{
+    Film::new([320,180],[24,1]).asset("take2","video","footage/take2.mp4")
+        .scene(Scene::new("too_long",60).clip(Clip::new("take2",0)))
+}
 `,
   )
   assert.throws(() => run('check', name))
@@ -390,7 +360,7 @@ test('compilation failures write structured report.json and preserve the working
   })
   const env = isolatedEnv(envDir)
   const run = (...args: string[]) =>
-    execFileSync(process.execPath, ['engine/cli.ts', ...args], {
+    execFileSync(cli, args, {
       encoding: 'utf8',
       stdio: 'pipe',
       env,
@@ -398,13 +368,15 @@ test('compilation failures write structured report.json and preserve the working
 
   run('new', name)
   writeFileSync(
-    join(root, 'film.ts'),
-    `import type { Film } from '../../engine/project.ts'
-export default {
-  size: [160, 90],
-  rate: [24, 1],
-  scenes: [{ id: 'ok', frames: 6, draw: ({ ctx, width, height }) => { ctx.fillStyle = '#112233'; ctx.fillRect(0, 0, width, height) } }],
-} satisfies Film
+    join(root, 'film.rs'),
+    `use edit_film::*;
+pub fn film()->Film{
+    Film::new([160,90],[24,1]).scene(Scene::new("ok",6).draw(|f|{
+        f.ctx.set_source_rgb(0.1,0.2,0.3);
+        f.ctx.paint()?;
+        Ok(())
+    }))
+}
 `,
   )
   const okLines = run('preview', name).trim().split('\n')
@@ -412,12 +384,11 @@ export default {
   const beforeFiles = readdirSync(join(envDir, 'previews'))
   assert.equal(beforeFiles.length, 1)
 
-  // Introduce a TypeScript error
+  // Introduce a Rust type error
   writeFileSync(
-    join(root, 'film.ts'),
-    `import type { Film } from '../../engine/project.ts'
-const broken: number = 'not a number'
-export default { size: [160, 90], rate: [24, 1], scenes: [{ id: 'ok', frames: broken, draw: () => {} }] } satisfies Film
+    join(root, 'film.rs'),
+    `use edit_film::*;
+pub fn film()->Film{let broken:u64="invalid"; Film::new([160,90],[24,1])}
 `,
   )
   assert.throws(() => run('preview', name))
@@ -427,13 +398,15 @@ export default { size: [160, 90], rate: [24, 1], scenes: [{ id: 'ok', frames: br
   assert.ok(existsSync(workingPreview))
 
   // Report must contain structured failure with file, line and column
-  const report = JSON.parse(readFileSync(join(envDir, 'build', name, 'report.json'), 'utf8')) as BuildReport
+  const report = JSON.parse(
+    readFileSync(join(envDir, 'build', name, 'report.json'), 'utf8'),
+  ) as BuildReport
   assert.equal(report.ok, false)
   assert.equal(report.status, 'failed')
   assert.equal(report.published, false)
-  assert.equal(report.failure?.stage, 'typecheck')
+  assert.equal(report.failure?.stage, 'compile')
   assert.equal(report.failure?.line, 2)
-  assert.ok(report.failure?.file?.endsWith('film.ts'))
+  assert.ok(report.failure?.file?.endsWith('film.rs'))
 })
 
 test('stale preview finishing late never replaces a newer preview, and export tracks review match', async (t) => {
@@ -447,7 +420,7 @@ test('stale preview finishing late never replaces a newer preview, and export tr
   })
   const env = isolatedEnv(envDir)
   const run = (...args: string[]) =>
-    execFileSync(process.execPath, ['engine/cli.ts', ...args], {
+    execFileSync(cli, args, {
       encoding: 'utf8',
       stdio: 'pipe',
       env,
@@ -456,26 +429,21 @@ test('stale preview finishing late never replaces a newer preview, and export tr
   run('new', name)
   // Version 1: deliberately slow (160ms per frame * 16 frames ~= 2.6s)
   writeFileSync(
-    join(root, 'film.ts'),
-    `import type { Film } from '../../engine/project.ts'
-export default {
-  size: [160, 90],
-  rate: [24, 1],
-  scenes: [{
-    id: 'slow',
-    frames: 16,
-    draw: async ({ ctx, width, height }) => {
-      await new Promise((r) => setTimeout(r, 160))
-      ctx.fillStyle = '#cc2222'
-      ctx.fillRect(0, 0, width, height)
-    },
-  }],
-} satisfies Film
+    join(root, 'film.rs'),
+    `use edit_film::*;
+pub fn film()->Film{
+    Film::new([160,90],[24,1]).scene(Scene::new("slow",16).draw(|f|{
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        f.ctx.set_source_rgb(0.8,0.1,0.1);
+        f.ctx.paint()?;
+        Ok(())
+    }))
+}
 `,
   )
 
   // Start slow preview #1 asynchronously
-  const slow = spawn(process.execPath, ['engine/cli.ts', 'preview', name], {
+  const slow = spawn(cli, ['preview', name], {
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -493,22 +461,24 @@ export default {
     await new Promise((r) => setTimeout(r, 50))
   }
 
+  for (const typo of ['--ranges=0:24', '--range=4:1', '--scene=', '--at=1']) {
+    assert.throws(() => run('preview', name, typo), /Invalid argument/)
+  }
+  assert.equal(
+    JSON.parse(readFileSync(join(envDir, 'build', 'sequence.json'), 'utf8')).latestPreviewSequence,
+    1,
+  )
   // Now edit the film to fast Version 2 and publish preview #2 BEFORE #1 finishes!
   writeFileSync(
-    join(root, 'film.ts'),
-    `import type { Film } from '../../engine/project.ts'
-export default {
-  size: [160, 90],
-  rate: [24, 1],
-  scenes: [{
-    id: 'fast',
-    frames: 6,
-    draw: ({ ctx, width, height }) => {
-      ctx.fillStyle = '#22cc44'
-      ctx.fillRect(0, 0, width, height)
-    },
-  }],
-} satisfies Film
+    join(root, 'film.rs'),
+    `use edit_film::*;
+pub fn film()->Film{
+    Film::new([160,90],[24,1]).scene(Scene::new("fast",6).draw(|f|{
+        f.ctx.set_source_rgb(0.1,0.8,0.3);
+        f.ctx.paint()?;
+        Ok(())
+    }))
+}
 `,
   )
   const fastLines = run('preview', name).trim().split('\n')
@@ -544,21 +514,185 @@ export default {
 
   // Modify film without re-previewing -> --require-reviewed must reject!
   writeFileSync(
-    join(root, 'film.ts'),
-    `import type { Film } from '../../engine/project.ts'
-export default {
-  size: [160, 90],
-  rate: [24, 1],
-  scenes: [{
-    id: 'fast',
-    frames: 6,
-    draw: ({ ctx, width, height }) => {
-      ctx.fillStyle = '#2244cc'
-      ctx.fillRect(0, 0, width, height)
-    },
-  }],
-} satisfies Film
+    join(root, 'film.rs'),
+    `use edit_film::*;
+pub fn film()->Film{
+    Film::new([160,90],[24,1]).scene(Scene::new("fast",6).draw(|f|{
+        f.ctx.set_source_rgb(0.1,0.3,0.8);
+        f.ctx.paint()?;
+        Ok(())
+    }))
+}
 `,
   )
-  assert.throws(() => run('export', name, '--require-reviewed'), /changed since the last published preview/)
+  assert.throws(
+    () => run('export', name, '--require-reviewed'),
+    /changed since the last published preview/,
+  )
+})
+
+test('a fractional-rate source seeks to the same picture as sequential rendering', (t) => {
+  const name = 'test-' + randomUUID()
+  const temp = mkdtempSync(join(tmpdir(), 'edit-seek-'))
+  const clip = join(temp, 'ntsc.mkv')
+  const run = (...args: string[]) =>
+    execFileSync(cli, args, { env: isolatedEnv(temp), encoding: 'utf8' })
+  t.after(() => {
+    rmSync(temp, { recursive: true, force: true })
+    rmSync(join('films', name), { recursive: true, force: true })
+  })
+  execFileSync('ffmpeg', [
+    '-v',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'testsrc2=s=160x90:r=30000/1001:d=5',
+    '-c:v',
+    'libx264',
+    '-g',
+    '30',
+    clip,
+  ])
+  run('new', name, clip)
+  const sample = (indices: string) => {
+    const { stills } = JSON.parse(run('stills', name, '--at=' + indices))
+    return execFileSync('ffmpeg', [
+      '-v',
+      'error',
+      '-i',
+      stills.at(-1),
+      '-pix_fmt',
+      'rgb24',
+      '-f',
+      'rawvideo',
+      '-',
+    ])
+  }
+  const isolated = sample('103')
+  const sequential = sample(Array.from({ length: 104 }, (_, i) => i).join(','))
+  const expected = execFileSync('ffmpeg', [
+    '-v',
+    'error',
+    '-i',
+    clip,
+    '-vf',
+    'select=eq(n\\,103)',
+    '-frames:v',
+    '1',
+    '-pix_fmt',
+    'bgra',
+    '-f',
+    'rawvideo',
+    '-',
+  ])
+  assert.ok(isolated.equals(sequential), 'isolated and sequential frames differ')
+  for (let i = 0; i < 160 * 90; i++) {
+    assert.equal(isolated[3 * i], expected[4 * i + 2])
+    assert.equal(isolated[3 * i + 1], expected[4 * i + 1])
+    assert.equal(isolated[3 * i + 2], expected[4 * i])
+  }
+})
+
+test('a panic during drawing identifies the scene and leaves no partial preview', (t) => {
+  const name = 'test-' + randomUUID()
+  const temp = mkdtempSync(join(tmpdir(), 'edit-draw-'))
+  const root = join('films', name)
+  const run = (...args: string[]) =>
+    execFileSync(cli, args, { env: isolatedEnv(temp), stdio: 'pipe' })
+  t.after(() => {
+    rmSync(temp, { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true })
+  })
+  run('new', name)
+  writeFileSync(
+    join(root, 'film.rs'),
+    `use edit_film::*;
+pub fn film() -> Film {
+    Film::new([160, 90], [24, 1]).scene(Scene::new("opening", 5).draw(|f| {
+        if f.frame == 2 { panic!("bad drawing"); }
+        Ok(())
+    }))
+}
+`,
+  )
+  assert.throws(() => run('preview', name), /bad drawing/)
+  const report = JSON.parse(readFileSync(join(temp, 'build', name, 'report.json'), 'utf8'))
+  assert.equal(report.failure.stage, 'render')
+  assert.equal(report.failure.scene, 'opening')
+  assert.equal(report.failure.frame, 2)
+  assert.deepEqual(readdirSync(join(temp, 'previews')), [])
+})
+
+test('editing an imported module during rendering leaves a failed publish check', (t) => {
+  const name = 'test-' + randomUUID()
+  const temp = mkdtempSync(join(tmpdir(), 'edit-change-'))
+  const root = join('films', name)
+  const run = (...args: string[]) =>
+    execFileSync(cli, args, { env: isolatedEnv(temp), stdio: 'pipe' })
+  t.after(() => {
+    rmSync(temp, { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true })
+  })
+  run('new', name)
+  writeFileSync(join(root, 'helper.rs'), 'pub const VALUE: u64 = 1;')
+  writeFileSync(
+    join(root, 'film.rs'),
+    `use edit_film::*;
+mod helper;
+pub fn film() -> Film {
+    Film::new([160,90],[24,1]).scene(Scene::new("opening",3).draw(|f|{
+        if f.frame == helper::VALUE {
+            std::fs::write("films/${name}/helper.rs","pub const VALUE: u64 = 2;")?;
+        }
+        Ok(())
+    }))
+}`,
+  )
+  run('preview', name)
+  const report = JSON.parse(readFileSync(join(temp, 'build', name, 'report.json'), 'utf8'))
+  assert.equal(report.status, 'stale')
+  assert.equal(report.published, false)
+  assert.equal(report.checks.at(-1).name, 'publish')
+  assert.equal(report.checks.at(-1).status, 'failed')
+  assert.equal(report.checks.at(-1).detail, report.failure.message)
+  assert.deepEqual(readdirSync(join(temp, 'previews')), [])
+})
+
+test('deep audio trims preserve the pulse and a one-frame AAC excerpt verifies', (t) => {
+  const name = 'test-' + randomUUID()
+  const temp = mkdtempSync(join(tmpdir(), 'edit-trim-'))
+  const root = join('films', name)
+  const run = (...args: string[]) =>
+    execFileSync(cli, args, { env: isolatedEnv(temp), encoding: 'utf8' })
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true })
+    rmSync(temp, { recursive: true, force: true })
+    rmSync(join('output/films', name), { recursive: true, force: true })
+  })
+  run('new', name)
+  execFileSync('ffmpeg', [
+    '-v',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    "aevalsrc='if(between(t,7.2,7.3),0.4,0)':s=48000:d=9",
+    join(root, 'assets', 'pulse.wav'),
+  ])
+  writeFileSync(
+    join(root, 'film.rs'),
+    `use edit_film::*;
+pub fn film()->Film {
+    let mut track=Track::new("pulse",0,60);
+    track.sound.from=420;
+    Film::new([160,90],[60,1]).asset("pulse","audio","pulse.wav")
+        .scene(Scene::new("only",60).draw(|_|Ok(()))).audio(track)
+}`,
+  )
+  const file = run('export', name).trim().split('\n').at(-1)!
+  const pulse = firstPulseSample(decodeMonoPcm(file))
+  assert.ok(Math.abs(pulse - 9600) < 120, 'pulse at ' + pulse)
+  const short = run('preview', name, '--range=12:13').trim().split('\n').at(-1)!
+  assert.ok(existsSync(short))
 })

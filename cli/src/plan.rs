@@ -1,0 +1,359 @@
+use anyhow::{Context, Result, ensure};
+use edit_engine::FrameRate;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub fn identifier(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+#[derive(Serialize)]
+pub struct Asset {
+    pub kind: String,
+    pub file: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sound {
+    pub asset: String,
+    pub from: u64,
+    pub volume: f64,
+    pub fade_in: f64,
+    pub fade_out: f64,
+}
+
+#[derive(Serialize)]
+pub struct Clip {
+    #[serde(flatten)]
+    pub sound: Sound,
+    pub speed: f64,
+    pub muted: bool,
+    pub visible: bool,
+    pub fit: String,
+}
+
+#[derive(Serialize)]
+pub struct Scene {
+    #[serde(skip)]
+    pub draw: Option<fn(&crate::Frame) -> Result<()>>,
+    pub id: String,
+    pub frames: u64,
+    pub start: u64,
+    pub end: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip: Option<Clip>,
+}
+
+#[derive(Serialize)]
+pub struct Track {
+    #[serde(flatten)]
+    pub sound: Sound,
+    pub at: u64,
+    pub frames: u64,
+}
+
+#[derive(Serialize)]
+pub struct Plan {
+    pub name: String,
+    pub size: [u32; 2],
+    pub rate: [u32; 2],
+    pub assets: BTreeMap<String, Asset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soundtrack: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<Track>,
+    pub scenes: Vec<Scene>,
+    pub frames: u64,
+}
+
+impl Plan {
+    pub fn compile(mut self, name: &str) -> Result<Self> {
+        self.name = name.into();
+        self.frames = 0;
+        ensure!(
+            self.size.iter().all(|n| *n >= 4 && n % 2 == 0),
+            "Expected even dimensions of at least 4 pixels"
+        );
+        let rate = FrameRate::new(self.rate[0], self.rate[1]).context("Invalid frame rate")?;
+        for (id, a) in &self.assets {
+            ensure!(
+                identifier(id)
+                    && !a.file.is_empty()
+                    && matches!(a.kind.as_str(), "audio" | "video" | "image" | "font"),
+                "Invalid asset {id}"
+            );
+        }
+        let kind = |id: &str| self.assets.get(id).map(|a| a.kind.as_str());
+        if let Some(id) = &self.soundtrack {
+            ensure!(
+                matches!(kind(id), Some("audio" | "video")),
+                "Invalid soundtrack {id}"
+            );
+        }
+        let validate = |s: &Sound| -> Result<()> {
+            ensure!(
+                matches!(kind(&s.asset), Some("audio" | "video"))
+                    && s.volume.is_finite()
+                    && s.fade_in.is_finite()
+                    && s.fade_out.is_finite()
+                    && s.volume >= 0.
+                    && s.fade_in >= 0.
+                    && s.fade_out >= 0.
+                    && s.from < 1 << 53,
+                "Invalid audio or clip settings for {}",
+                s.asset
+            );
+            Ok(())
+        };
+        ensure!(!self.scenes.is_empty(), "Expected at least one scene");
+        let mut ids = BTreeSet::new();
+        for s in &mut self.scenes {
+            ensure!(
+                identifier(&s.id) && ids.insert(&s.id) && s.frames > 0,
+                "Invalid or duplicate scene {}",
+                s.id
+            );
+            ensure!(
+                s.draw.is_some() || s.clip.as_ref().is_some_and(|c| c.visible),
+                "Scene {} needs a visible clip or draw function",
+                s.id
+            );
+            s.start = self.frames;
+            self.frames = self
+                .frames
+                .checked_add(s.frames)
+                .context("Too many frames")?;
+            ensure!(
+                self.frames < 1 << 53 && rate.frame_ns(self.frames).is_some(),
+                "Movie exceeds frame clock"
+            );
+            s.end = self.frames;
+            if let Some(c) = &s.clip {
+                validate(&c.sound)?;
+                ensure!(
+                    kind(&c.sound.asset) == Some("video")
+                        && (0.05..=100.).contains(&c.speed)
+                        && matches!(c.fit.as_str(), "contain" | "cover" | "fill"),
+                    "Invalid clip in {} (expected video, speed 0.05–100, and contain, cover or fill)",
+                    s.id
+                );
+            }
+        }
+        for t in &mut self.audio {
+            validate(&t.sound)?;
+            ensure!(t.at < self.frames, "Audio starts beyond film");
+            ensure!(
+                t.frames > 0 && t.frames <= self.frames - t.at,
+                "Invalid audio duration"
+            );
+        }
+        Ok(self)
+    }
+
+    pub fn range(&self, flag: &str) -> Result<[u64; 2]> {
+        if flag.is_empty() {
+            return Ok([0, self.frames]);
+        }
+        if let Some(id) = flag.strip_prefix("--scene=") {
+            let scene = self
+                .scenes
+                .iter()
+                .find(|s| s.id == id)
+                .context("Unknown scene")?;
+            return Ok([scene.start, scene.end]);
+        }
+        let (a, b) = flag
+            .strip_prefix("--range=")
+            .and_then(|s| s.split_once(':'))
+            .context("Expected --range=START:END")?;
+        let (a, b) = (a.parse()?, b.parse()?);
+        ensure!(a < b && b <= self.frames, "Range outside film");
+        Ok([a, b])
+    }
+
+    pub fn stills(&self, flag: &str) -> Result<BTreeSet<u64>> {
+        let mut frames = BTreeSet::new();
+        if let Some(list) = flag.strip_prefix("--at=") {
+            for token in list.split(',') {
+                let i = token.parse()?;
+                ensure!(i < self.frames, "Frame outside film");
+                frames.insert(i);
+            }
+        } else {
+            let mut pick = |a, b| {
+                frames.extend([a, (a + b) / 2, b - 1]);
+            };
+            if flag.is_empty() {
+                for s in &self.scenes {
+                    pick(s.start, s.end)
+                }
+            } else {
+                let [a, b] = self.range(flag)?;
+                pick(a, b);
+            }
+        }
+        Ok(frames)
+    }
+}
+
+impl Plan {
+    pub fn new(size: [u32; 2], rate: [u32; 2]) -> Self {
+        Self {
+            name: String::new(),
+            size,
+            rate,
+            assets: BTreeMap::new(),
+            scenes: vec![],
+            audio: vec![],
+            soundtrack: None,
+            frames: 0,
+        }
+    }
+    pub fn asset(mut self, id: &str, kind: &str, file: &str) -> Self {
+        self.assets.insert(
+            id.into(),
+            Asset {
+                kind: kind.into(),
+                file: file.into(),
+            },
+        );
+        self
+    }
+    pub fn soundtrack(mut self, asset: &str) -> Self {
+        self.soundtrack = Some(asset.to_owned());
+        self
+    }
+    pub fn audio(mut self, track: Track) -> Self {
+        self.audio.push(track);
+        self
+    }
+    pub fn scene(mut self, scene: Scene) -> Self {
+        self.scenes.push(scene);
+        self
+    }
+}
+impl Track {
+    pub fn new(asset: &str, at: u64, frames: u64) -> Self {
+        Self {
+            sound: Sound::new(asset),
+            at,
+            frames,
+        }
+    }
+}
+impl Scene {
+    pub fn new(id: &str, frames: u64) -> Self {
+        Self {
+            id: id.into(),
+            frames,
+            start: 0,
+            end: 0,
+            clip: None,
+            draw: None,
+        }
+    }
+    pub fn draw(mut self, draw: fn(&crate::Frame) -> Result<()>) -> Self {
+        self.draw = Some(draw);
+        self
+    }
+    pub fn clip(mut self, clip: Clip) -> Self {
+        self.clip = Some(clip);
+        self
+    }
+}
+impl Sound {
+    pub fn new(asset: &str) -> Self {
+        Self {
+            asset: asset.into(),
+            from: 0,
+            volume: 1.,
+            fade_in: 0.,
+            fade_out: 0.,
+        }
+    }
+}
+impl Clip {
+    pub fn new(asset: &str, from: u64) -> Self {
+        Self {
+            sound: Sound {
+                from,
+                ..Sound::new(asset)
+            },
+            speed: 1.,
+            muted: false,
+            visible: true,
+            fit: "contain".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn short(intro: u64) -> Plan {
+        Plan::new([640, 360], [24, 1])
+            .asset("v", "video", "v.mp4")
+            .asset("bgm", "audio", "bgm.wav")
+            .scene(Scene::new("intro", intro).clip(Clip::new("v", 0)))
+            .scene(Scene::new("interview", 48).draw(|_| Ok(())))
+    }
+
+    #[test]
+    fn downstream_starts_and_excerpts_follow_scene_durations() {
+        let film = short(12).compile("short").unwrap();
+        assert_eq!(film.frames, 60);
+        assert_eq!(film.range("--scene=interview").unwrap(), [12, 60]);
+        assert_eq!(film.range("--range=10:15").unwrap(), [10, 15]);
+        let longer = short(18).compile("short").unwrap();
+        assert_eq!(longer.range("--scene=interview").unwrap(), [18, 66]);
+        assert_eq!(longer.stills("--at=2,1,2").unwrap(), BTreeSet::from([1, 2]));
+        for flag in [
+            "--scene=missing",
+            "--range=10:10",
+            "--range=10:61",
+            "--range=-1:7",
+            "--unknown",
+        ] {
+            assert!(film.range(flag).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_formats_scenes_clips_and_audio() {
+        let invalid = |change: fn(&mut Plan)| {
+            let mut p = short(12);
+            change(&mut p);
+            assert!(p.compile("short").is_err());
+        };
+        invalid(|p| p.size = [641, 360]);
+        invalid(|p| p.rate = [24, 0]);
+        invalid(|p| p.scenes.clear());
+        invalid(|p| p.scenes[0].frames = 0);
+        invalid(|p| p.scenes[1].id = "intro".into());
+        invalid(|p| p.scenes[1].draw = None);
+        invalid(|p| p.soundtrack = Some("missing".into()));
+        invalid(|p| p.scenes[0].clip = Some(Clip::new("missing", 0)));
+        invalid(|p| p.scenes[0].clip.as_mut().unwrap().speed = 0.);
+        invalid(|p| {
+            p.scenes[0].frames = 1;
+            p.scenes[0].clip.as_mut().unwrap().speed = f64::MAX;
+        });
+        invalid(|p| {
+            p.audio.push(Track {
+                at: 60,
+                frames: 1,
+                sound: Sound::new("bgm"),
+            })
+        });
+        invalid(|p| {
+            p.audio.push(Track {
+                at: 40,
+                frames: 25,
+                sound: Sound::new("bgm"),
+            })
+        });
+    }
+}
