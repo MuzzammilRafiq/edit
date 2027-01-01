@@ -3,7 +3,7 @@
 Video editing is programming. In Edit, each film is a small Rust program. You describe the edit to your coding agent, and the agent writes the code. Edit compiles the film, draws the frames, mixes the sound, checks the result and shows a preview in a simple browser player. You watch it, reply in the same chat and ask for the final export when you are happy.
 
 1. **Direct.** Tell your agent what you want, with or without footage.
-2. **Write.** The agent edits `films/<name>/film.rs`. Scenes play in order, and each one sets its length in frames and has a clip, a drawing function or both.
+2. **Write.** The agent edits `src/main.rs`. Scenes play in order, and each one sets its length in frames and has a clip, a drawing function or both.
 3. **Preview.** The film command renders a half-size copy and verifies it. The player picks it up automatically.
 4. **Deliver.** The agent exports at full resolution from the same code and the original media.
 
@@ -19,87 +19,51 @@ Edit is in early alpha. Commands and film code may change without backward compa
 
 ## Quick start
 
-You need macOS or Linux, stable Rust, a recent Node.js LTS with npm, and the [native libraries](library/guides/engine.md#run) for rendering films. Run these commands from the repository root.
+For local development, install Node 24+, npm, current stable Rust (Cargo 1.91+ for the shared build cache) and the [native rendering libraries](library/guides/engine.md#run). From this repository run
 
 ```sh
 npm ci
-npm start
+npm run playground
 ```
 
-Open [the player](http://127.0.0.1:4317/) in your agent's browser pane or a normal browser window. Then publish the example from a second terminal:
+This builds Edit, links the executable into `~/.local/bin` and runs `edit init` in a new folder such as `playground/test-1`. Each project has its own Git history. The Edit repository ignores the entire `playground/` folder. Keep that bin directory on your PATH. Open the printed folder in a fresh coding agent and ask it to make a video. Try “Make a three-second title card with my name and show me the preview.”
+
+Once built, create more projects anywhere with
 
 ```sh
-npm run example
+edit init my-film path/to/take.mp4
+cd my-film
+edit check
+edit preview
+edit play
 ```
 
-[Umbra](films/umbra/film.rs) is a silent six-second eclipse drawn entirely in code. Press Space or click the picture to play. Then ask your agent to delay the title by half a second and publish another preview.
+Open the address printed by the last command. Leave it running while the agent works. Omit the footage to start with a title card. With footage, Edit copies the files into `assets/` and plays the videos in order. Back up recordings separately because Git ignores `assets/footage/`.
 
-[Totality](films/totality/film.rs) shows how to edit real footage. It cuts one NASA eclipse recording into three scenes, speeds one up and adds a title. Publish it with `npm run film -- preview totality`.
+## Inside a film
 
-To edit your own video, start a film from it:
-
-```sh
-npm run film -- new my-film path/to/take.mp4
-npm run film -- preview my-film
-```
-
-## Film commands
+Each folder is a standalone Cargo project. [AGENTS.md](template/AGENTS.md) and the [make-video skill](template/.agents/skills/make-video/SKILL.md) tell the agent how to work. Only build trusted projects. Rust code runs with your permissions.
 
 | Command | Result |
 |---|---|
-| `npm run film -- probe FILE` | Show a media file's size, frame rate, duration and audio |
-| `npm run film -- new NAME [SOURCE...]` | Create a film, optionally from local videos |
-| `npm run film -- check NAME` | Compile the film, check its timing and assets, and draw each scene's first and last frames |
-| `npm run film -- stills NAME --at=0,24` | Save chosen frames as PNG files |
-| `npm run film -- preview NAME [--range=0:48]` | Publish a half-size preview to the player |
-| `npm run film -- export NAME --require-previewed` | Render at full size into `output/films/NAME/` |
+| `edit guide` | Read the [film guide](library/guides/films.md) |
+| `edit probe FILE` | Inspect media |
+| `edit check` | Compile and draw scene boundaries |
+| `edit stills --at=0,24` | Save full-size PNGs in `.edit/stills/` |
+| `edit preview` | Publish a verified draft in `previews/` |
+| `edit play` | Serve this project's player on loopback |
+| `edit export --require-previewed` | Write a full-resolution file to `output/` if the latest full preview matches |
 
-`--require-previewed` refuses to export unless the latest preview covers the whole film and was made from the same inputs. It cannot tell whether anyone watched it.
+Use `--range=24:48` for frames 24 through 47 or `--scene=ID` for one scene. A preview check cannot tell whether anyone watched it. Look in `.edit/report.json` for diagnostics.
 
-The [film guide](library/guides/films.md) covers scenes, clips, sound and drawing. To skip npm, run `sh scripts/film.sh check umbra`.
+## Developing Edit
 
-## Connect your agent
+Change the engine or template here. Run `npm run playground -- demo path/to/clip.mp4` to try the user workflow in a fresh folder. Set `EDIT_PLAYGROUND` or `EDIT_BIN` to override the parent directory or link location. Fix problems here and regenerate a fresh project. Existing projects keep their own instructions and source.
 
-The agent needs permission to run commands and write files in this repository. It should read [AGENTS.md](AGENTS.md) for the project's principles and the [edit-preview skill](.agents/skills/edit-preview/SKILL.md) for the workflow.
+This alpha uses an absolute path to this checkout's `film/` library. Changes to that library affect existing films. Moving the checkout requires updating their Cargo manifests and rebuilding the CLI. The Edit CLI shares compiled dependencies across projects and keeps final binaries under each project's `.edit/target/`. Plain Cargo builds stay local.
 
-MCP is optional. While the server is running, it offers the same skill plus the current preview location as read-only resources.
+Run `npm run build` to rebuild the CLI and embedded player, `npm run dev` for UI development, or `npm test` for Rust, film integration and Chrome playback tests.
 
-| Host | Setup |
-|---|---|
-| [Codex](https://developers.openai.com/codex/mcp/) | Trust this project and open a new thread. [Project settings](.codex/config.toml) register `edit`. Check with `codex mcp get edit`. |
-| [Claude Code](https://code.claude.com/docs/en/mcp) | Start it in this repository and approve the [project server](.mcp.json). Check with `claude mcp get edit`. |
-| Other local MCP clients | Add a Streamable HTTP server named `edit` at `http://127.0.0.1:4317/mcp`. |
+From [Umbra](examples/umbra/src/main.rs) or [Totality](examples/totality/src/main.rs), run `edit preview` and `edit play`. Umbra draws an eclipse in code. Totality cuts a NASA recording into three scenes.
 
-## Use another renderer
-
-Render to a hidden file in `.edit/previews/`, check it, then rename it to a new name such as `review-003.mp4`. The player checks for new files every second and keeps the old picture until the new one is ready. The [architecture guide](library/guides/architecture.md#the-handoff) lists the accepted filenames.
-
-## Safety
-
-Film code is ordinary Rust that runs with your permissions, so only build films you trust. The server never runs film code and only listens on this machine. Any local program can read files in `.edit/previews/`, so keep private source media elsewhere.
-
-## Repository map
-
-| Path | Purpose |
-|---|---|
-| [cli](cli/src/lib.rs) | The film tool: import, compile, plan, draw, mix, encode, verify and publish |
-| [engine](engine/src/lib.rs) | Exact frame timing and motion curves used by films, plus an experimental clip track that films do not use yet |
-| [server](server/src/main.rs) | Local server for the player, previews and read-only MCP resources |
-| [web](web/src/) | The React player |
-| [films](films/) | Film source code and assets |
-| [library](library/README.md) | Guides, plus local research notes |
-| `.edit/` | Generated previews, plans, reports and stills |
-| `output/films/` | Full-size exports |
-| `build/` | Compiled code and test results |
-
-Git ignores the last three.
-
-## Development
-
-| Command | Result |
-|---|---|
-| `npm run dev` | Run the player with live reload at [127.0.0.1:5173](http://127.0.0.1:5173/) and the server on 4317 |
-| `npm run build` | Type-check and build everything |
-| `npm test` | Run the Rust, film, browser and MCP tests. Needs Node 24+, Chrome and the [native libraries](library/guides/engine.md#run). |
-
-Restart the server after changing Rust code or the skill, which is built into it.
+See the [architecture guide](library/guides/architecture.md) and [engine credits](library/guides/engine.md).

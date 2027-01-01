@@ -2,11 +2,11 @@
 name = "edit-server"
 edition = "2024"
 version = "0.1.0"
+license = "MIT"
 publish = false
 
 [dependencies]
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs"] }
 tower-http = { version = "0.6", features = ["fs", "set-header"] }
-rmcp = { version = "3.17", features = ["transport-streamable-http-server"] }
 serde_json = "1"

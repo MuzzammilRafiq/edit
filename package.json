@@ -3,14 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "concurrently -k -n api,web \"npm run api\" \"vite web\"",
-    "api": "sh scripts/cargo.sh run --quiet -p edit-server",
-    "build": "tsc -p web && vite build web && sh scripts/cargo.sh build --workspace",
-    "test": "sh scripts/cargo.sh test --workspace && npm run build && node --test tests/film.test.ts && playwright test",
-    "start": "vite build web && npm run api",
-    "example": "sh scripts/film.sh preview umbra",
-    "example:final": "sh scripts/film.sh export umbra",
-    "film": "sh scripts/film.sh"
+    "build:web": "tsc -p web && vite build web",
+    "build": "npm run build:web && sh scripts/cargo.sh build --workspace",
+    "playground": "sh scripts/playground.sh",
+    "dev": "npm run build && concurrently --kill-others-on-fail -n player,web \"cd examples/totality && ../../build/cargo/debug/edit play --port=4317\" \"vite web\"",
+    "test": "npm run build && sh scripts/cargo.sh test --workspace && node --test tests/film.test.ts && playwright test"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^6.0.1",
@@ -19,7 +16,6 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.3",
     "@playwright/test": "^1.66.1",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",

@@ -12,8 +12,12 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
-const cli = 'build/cargo/debug/edit-film'
+import type { TestContext } from 'node:test'
+// One disposable dependency cache for the suite, including the examples.
+const cache = mkdtempSync(join(tmpdir(), 'edit-cache-'))
+process.env.CARGO_BUILD_BUILD_DIR = cache
+test.after(() => rmSync(cache, { recursive: true, force: true }))
+const cli = join(process.cwd(), 'build/cargo/debug/edit')
 
 interface BuildReport {
   ok: boolean
@@ -57,37 +61,84 @@ function firstPulseSample(samples: Int16Array, fromSample = 0, threshold = 1000)
   return -1
 }
 
-function isolatedEnv(root: string) {
-  return {
-    ...process.env,
-    EDIT_BUILD_DIR: join(root, 'build'),
-    EDIT_PREVIEWS_DIR: join(root, 'previews'),
-  }
+function project(t: TestContext) {
+  const temp = mkdtempSync(join(tmpdir(), 'edit test-'))
+  t.after(() => rmSync(temp, { recursive: true, force: true }))
+  const root = join(temp, 'movie')
+  const run = (...args: string[]) =>
+    execFileSync(cli, args, {
+      cwd: args[0] === 'init' || args[0] === 'probe' ? process.cwd() : join(root, 'src'),
+      encoding: 'utf8',
+      stdio: 'pipe',
+    })
+  return { root, temp, run }
 }
 
-test('the example films pass their checks', (t) => {
-  const temp = mkdtempSync(join(tmpdir(), 'edit-examples-'))
-  t.after(() => rmSync(temp, { recursive: true, force: true }))
+test('Edit crates are not film projects', () => {
+  for (const cwd of ['cli', 'film']) {
+    assert.throws(() => execFileSync(cli, ['check'], { cwd, stdio: 'pipe' }), /No Edit project/)
+  }
+})
+
+test('build scripts can watch directories and include generated Rust', (t) => {
+  const { root, run } = project(t)
+  run('init', root)
+  writeFileSync(join(root, 'build.rs'), `fn main() {
+    println!("cargo:rerun-if-changed=assets/fonts");
+    println!("cargo:rerun-if-changed=optional.txt");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("frames.rs"), "48").unwrap();
+  }`)
+  const src = join(root, 'src/main.rs')
+  writeFileSync(src, readFileSync(src, 'utf8').replace('"opening", 72',
+    '"opening", include!(concat!(env!("OUT_DIR"), "/frames.rs"))'))
+  assert.equal(JSON.parse(run('check')).frames, 48)
+})
+
+test('the example films pass their checks', () => {
   for (const [name, frames] of [['umbra', 144], ['totality', 420]] as const) {
-    const plan = execFileSync(cli, ['check', name], { env: isolatedEnv(temp), encoding: 'utf8' })
+    const plan = execFileSync(cli, ['check'], { cwd: join('examples', name), encoding: 'utf8' })
     assert.equal(JSON.parse(plan).frames, frames)
   }
 })
 
-test('a fresh film loads footage, a graphic and sync audio, and renders a scene in isolation', async (t) => {
-  const name = 'test-' + randomUUID()
-  const root = join('films', name)
-  const assets = join(root, 'assets')
-  const envDir = mkdtempSync(join(tmpdir(), 'edit-test-'))
-  t.after(() => rmSync(envDir, { recursive: true, force: true }))
-  const env = isolatedEnv(envDir)
-  const run = (...args: string[]) => execFileSync(cli, args, { stdio: 'pipe', env })
+test('init gives an agent a working project and keeps generated files local', (t) => {
+  const { root, run } = project(t)
+  assert.throws(() => run('init', root, join(root, 'missing.mp4')))
+  assert.equal(existsSync(root), false)
+  run('init', root)
+  for (const file of [
+    'AGENTS.md', 'CLAUDE.md', '.agents/skills/make-video/SKILL.md',
+    '.claude/skills/make-video/SKILL.md', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml',
+  ]) assert.ok(statSync(join(root, file)).isFile(), file)
+  assert.match(run('guide'), /edit preview/)
+  assert.equal(JSON.parse(run('check')).frames, 72)
+  const preview = run('preview').trim().split('\n').at(-1)!
+  assert.equal(statSync(preview).size > 0, true)
+  assert.equal(readdirSync(join(root, 'previews')).length, 1)
+  assert.ok(existsSync(join(root, '.edit/target/debug/movie')))
+  assert.equal(existsSync(join(root, 'target')), false)
+})
 
-  run('new', name)
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  assert.throws(() => run('new', name))
-  assert.match(readFileSync(join(root, 'film.rs'), 'utf8'), /opening/)
-  assert.match(run('check', name).toString(), /"frames":72/)
+test('the shared cache isolates two films with the same package name', (t) => {
+  const a = project(t)
+  const b = project(t)
+  a.run('init', a.root)
+  b.run('init', b.root)
+  const source = join(b.root, 'src/main.rs')
+  writeFileSync(source, readFileSync(source, 'utf8').replace('"opening", 72', '"opening", 48'))
+  assert.equal(JSON.parse(a.run('check')).frames, 72)
+  assert.equal(JSON.parse(b.run('check')).frames, 48)
+  assert.equal(JSON.parse(a.run('check')).frames, 72)
+})
+
+test('a fresh film loads footage, a graphic and sync audio, and renders a scene in isolation', async (t) => {
+  const { root, run } = project(t)
+  const assets = join(root, 'assets')
+  run('init', root)
+  assert.throws(() => run('init', root))
+  assert.match(readFileSync(join(root, 'src/main.rs'), 'utf8'), /opening/)
+  assert.match(run('check').toString(), /"frames":72/)
   writeFileSync(
     join(assets, 'badge.svg'),
     '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="red"/></svg>',
@@ -110,9 +161,10 @@ test('a fresh film loads footage, a graphic and sync audio, and renders a scene 
     join(assets, 'clip.mp4'),
   ])
   writeFileSync(
-    join(root, 'film.rs'),
+    join(root, 'src/main.rs'),
     `
 use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
 pub fn film() -> Film {
     let draw = |f: &Frame| {
         assert_eq!(f.frame, f.global_frame % 24);
@@ -131,42 +183,24 @@ pub fn film() -> Film {
 }
 `,
   )
-  const still = () => readFileSync(JSON.parse(run('stills', name, '--at=25').toString()).stills[0])
+  const still = () => readFileSync(JSON.parse(run('stills', '--at=25').toString()).stills[0])
   assert.deepEqual(still(), still())
-  const out = run('export', name, '--scene=last').toString().trim().split('\n').at(-1)!
-  t.after(() => rmSync(join('output/films', name), { recursive: true, force: true }))
+  const out = run('export', '--scene=last').toString().trim().split('\n').at(-1)!
   const first = firstPulseSample(decodeMonoPcm(out))
   assert.ok(
     Math.abs(first - 9600) < 120,
     'audio must start 0.2s into the second scene, got ' + first,
   )
   rmSync(join(assets, 'badge.svg'))
-  assert.throws(() => run('check', name), /Asset badge/)
+  assert.throws(() => run('check'), /Asset badge/)
 })
 
 test('footage import, cuts, reordering, audio sync, layered audio, overlays and stills work end-to-end', async (t) => {
-  const name = 'test-' + randomUUID()
-  const root = join('films', name)
-  const mediaDir = mkdtempSync(join(tmpdir(), 'edit-media-'))
-  const envDir = mkdtempSync(join(tmpdir(), 'edit-env-'))
-  t.after(() => {
-    rmSync(root, { recursive: true, force: true })
-    rmSync(join('output/films', name), { recursive: true, force: true })
-    rmSync(mediaDir, { recursive: true, force: true })
-    rmSync(envDir, { recursive: true, force: true })
-  })
-  const env = isolatedEnv(envDir)
-  const run = (...args: string[]) =>
-    execFileSync(cli, args, {
-      encoding: 'utf8',
-      stdio: 'pipe',
-      env,
-    })
-
-  const clipA = join(mediaDir, 'clipA.mp4')
-  const clipB = join(mediaDir, 'clipB.mp4')
-  const bgm = join(mediaDir, 'bgm.wav')
-  const logo = join(mediaDir, 'logo.svg')
+  const { root, run, temp } = project(t)
+  const clipA = join(temp, 'clipA.mp4')
+  const clipB = join(temp, 'clipB.mp4')
+  const bgm = join(temp, 'bgm.wav')
+  const logo = join(temp, 'logo.svg')
 
   // clipA: 2.0s (48f @ 24fps), audio pulse at 1.2s..1.3s
   execFileSync('ffmpeg', [
@@ -225,7 +259,7 @@ test('footage import, cuts, reordering, audio sync, layered audio, overlays and 
 
   // 1. Probe reports exact metadata
   const probed = JSON.parse(
-    run('probe', clipA, clipB, bgm, logo, 'films/umbra/assets/fonts/inter.woff2'),
+    run('probe', clipA, clipB, bgm, logo, 'examples/umbra/assets/fonts/inter.woff2'),
   )
   assert.equal(probed.length, 5)
   assert.equal(probed[3].kind, 'image')
@@ -238,19 +272,20 @@ test('footage import, cuts, reordering, audio sync, layered audio, overlays and 
   assert.equal(probed[2].kind, 'audio')
 
   // 2. Import into a fresh film (originals remain intact)
-  run('new', name, clipA, clipB, bgm, logo)
+  run('init', root, clipA, clipB, bgm, logo)
   assert.ok(existsSync(clipA))
   assert.ok(existsSync(join(root, 'assets/footage/take1.mp4')))
   assert.ok(existsSync(join(root, 'assets/footage/take2.mp4')))
   assert.ok(existsSync(join(root, 'assets/audio/audio1.wav')))
   assert.ok(existsSync(join(root, 'assets/images/image1.svg')))
-  const importedPlan = JSON.parse(run('check', name).trim())
+  const importedPlan = JSON.parse(run('check').trim())
   assert.equal(importedPlan.frames, 84) // 48 + 36
 
   // 3. Edit: reorder take2 before take1, cut frames 12..24 out of take1, add caption + graphic overlay
   writeFileSync(
-    join(root, 'film.rs'),
+    join(root, 'src/main.rs'),
     `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
 pub fn film() -> Film {
     let mut clip=Clip::new("take2",0);
     clip.fit="cover".into();
@@ -275,7 +310,7 @@ pub fn film() -> Film {
   )
 
   // 4. Stills extraction produces lossless PNGs
-  const stillsOut = JSON.parse(run('stills', name, '--at=0,24,48'))
+  const stillsOut = JSON.parse(run('stills', '--at=0,24,48'))
   assert.equal(stillsOut.stills.length, 3)
   for (const png of stillsOut.stills) {
     assert.ok(statSync(png).size > 200)
@@ -283,7 +318,7 @@ pub fn film() -> Film {
   }
 
   // 5. Full preview publishes and syncs BOTH reordered & cut audio pulses!
-  const previewOut = run('preview', name).trim().split('\n')
+  const previewOut = run('preview').trim().split('\n')
   const previewFile = previewOut[previewOut.length - 1]
   assert.ok(existsSync(previewFile))
   const fullPcm = decodeMonoPcm(previewFile)
@@ -296,7 +331,7 @@ pub fn film() -> Film {
   assert.ok(Math.abs(pulse2 - 81600) < 200, 'cut clipA pulse expected near 81600, got ' + pulse2)
 
   // 6. Partial --range=24:60 excerpt preserves exact cut sync (pulse2 moves to 0.7s = 33,600)
-  const rangeOut = run('preview', name, '--range=24:60').trim().split('\n')
+  const rangeOut = run('preview', '--range=24:60').trim().split('\n')
   const rangeFile = rangeOut[rangeOut.length - 1]
   const rangePcm = decodeMonoPcm(rangeFile)
   const rangePulse = firstPulseSample(rangePcm, 0, 2000)
@@ -307,8 +342,9 @@ pub fn film() -> Film {
 
   // 7. Layered background music + clip speed & fades + cross-dissolve + manual visible:false transform
   writeFileSync(
-    join(root, 'film.rs'),
+    join(root, 'src/main.rs'),
     `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
 pub fn film() -> Film {
     let mut fast=Clip::new("take1",0);
     fast.speed=2.;
@@ -333,7 +369,7 @@ pub fn film() -> Film {
 }
 `,
   )
-  const layeredOut = run('export', name).trim().split('\n')
+  const layeredOut = run('export').trim().split('\n')
   const layeredFile = layeredOut[layeredOut.length - 1]
   const layeredPcm = decodeMonoPcm(layeredFile)
   assert.ok(Math.abs(layeredPcm.length - 72000) < 1800, '1.5s output should have ~72000 samples')
@@ -341,17 +377,18 @@ pub fn film() -> Film {
 
   // 8. Clip exceeding video duration fails cleanly at assets stage with actionable max-frames hint
   writeFileSync(
-    join(root, 'film.rs'),
+    join(root, 'src/main.rs'),
     `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
 pub fn film()->Film{
     Film::new([320,180],[24,1]).asset("take2","video","footage/take2.mp4")
         .scene(Scene::new("too_long",60).clip(Clip::new("take2",0)))
 }
 `,
   )
-  assert.throws(() => run('check', name))
+  assert.throws(() => run('check'))
   const boundsReport = JSON.parse(
-    readFileSync(join(envDir, 'build', name, 'report.json'), 'utf8'),
+    readFileSync(join(root, '.edit', 'report.json'), 'utf8'),
   ) as BuildReport
   assert.equal(boundsReport.ok, false)
   assert.equal(boundsReport.failure?.stage, 'assets')
@@ -361,25 +398,12 @@ pub fn film()->Film{
 })
 
 test('compilation failures write structured report.json and preserve the working preview', async (t) => {
-  const name = 'test-' + randomUUID()
-  const root = join('films', name)
-  const envDir = mkdtempSync(join(tmpdir(), 'edit-fail-'))
-  t.after(() => {
-    rmSync(root, { recursive: true, force: true })
-    rmSync(envDir, { recursive: true, force: true })
-  })
-  const env = isolatedEnv(envDir)
-  const run = (...args: string[]) =>
-    execFileSync(cli, args, {
-      encoding: 'utf8',
-      stdio: 'pipe',
-      env,
-    })
-
-  run('new', name)
+  const { root, run } = project(t)
+  run('init', root)
   writeFileSync(
-    join(root, 'film.rs'),
+    join(root, 'src/main.rs'),
     `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
 pub fn film()->Film{
     Film::new([160,90],[24,1]).scene(Scene::new("ok",6).draw(|f|{
         f.ctx.set_source_rgb(0.1,0.2,0.3);
@@ -389,58 +413,45 @@ pub fn film()->Film{
 }
 `,
   )
-  const okLines = run('preview', name).trim().split('\n')
+  const okLines = run('preview').trim().split('\n')
   const workingPreview = okLines[okLines.length - 1]
-  const beforeFiles = readdirSync(join(envDir, 'previews'))
+  const beforeFiles = readdirSync(join(root, 'previews'))
   assert.equal(beforeFiles.length, 1)
 
   // Introduce a Rust type error
   writeFileSync(
-    join(root, 'film.rs'),
+    join(root, 'src/main.rs'),
     `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
 pub fn film()->Film{let broken:u64="invalid"; Film::new([160,90],[24,1])}
 `,
   )
-  assert.throws(() => run('preview', name))
+  assert.throws(() => run('preview'))
 
   // Working preview must remain untouched!
-  assert.deepEqual(readdirSync(join(envDir, 'previews')), beforeFiles)
+  assert.deepEqual(readdirSync(join(root, 'previews')), beforeFiles)
   assert.ok(existsSync(workingPreview))
 
   // Report must contain structured failure with file, line and column
   const report = JSON.parse(
-    readFileSync(join(envDir, 'build', name, 'report.json'), 'utf8'),
+    readFileSync(join(root, '.edit', 'report.json'), 'utf8'),
   ) as BuildReport
   assert.equal(report.ok, false)
   assert.equal(report.status, 'failed')
   assert.equal(report.published, false)
   assert.equal(report.failure?.stage, 'compile')
-  assert.equal(report.failure?.line, 2)
-  assert.ok(report.failure?.file?.endsWith('film.rs'))
+  assert.equal(report.failure?.line, 3)
+  assert.ok(report.failure?.file?.endsWith('src/main.rs'))
 })
 
 test('stale preview finishing late never replaces a newer preview, and export checks the latest preview', async (t) => {
-  const name = 'test-' + randomUUID()
-  const root = join('films', name)
-  const envDir = mkdtempSync(join(tmpdir(), 'edit-stale-'))
-  t.after(() => {
-    rmSync(root, { recursive: true, force: true })
-    rmSync(join('output/films', name), { recursive: true, force: true })
-    rmSync(envDir, { recursive: true, force: true })
-  })
-  const env = isolatedEnv(envDir)
-  const run = (...args: string[]) =>
-    execFileSync(cli, args, {
-      encoding: 'utf8',
-      stdio: 'pipe',
-      env,
-    })
-
-  run('new', name)
+  const { root, run } = project(t)
+  run('init', root)
   // Version 1: deliberately slow (160ms per frame * 16 frames ~= 2.6s)
   writeFileSync(
-    join(root, 'film.rs'),
+    join(root, 'src/main.rs'),
     `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
 pub fn film()->Film{
     Film::new([160,90],[24,1]).scene(Scene::new("slow",16).draw(|f|{
         std::thread::sleep(std::time::Duration::from_millis(160));
@@ -453,8 +464,8 @@ pub fn film()->Film{
   )
 
   // Start slow preview #1 asynchronously
-  const slow = spawn(cli, ['preview', name], {
-    env,
+  const slow = spawn(cli, ['preview'], {
+    cwd: root,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let slowStderr = ''
@@ -464,7 +475,7 @@ pub fn film()->Film{
   const slowDone = new Promise<number | null>((resolve) => slow.once('close', resolve))
 
   // Wait until preview #1 has claimed sequence 1 and finished boundary checks (plan.json written)
-  const planPath = join(envDir, 'build', name, 'plan.json')
+  const planPath = join(root, '.edit', 'plan.json')
   const deadline = Date.now() + 15_000
   while (!existsSync(planPath)) {
     if (Date.now() > deadline) throw new Error('Slow preview did not start in time: ' + slowStderr)
@@ -472,16 +483,17 @@ pub fn film()->Film{
   }
 
   for (const typo of ['--ranges=0:24', '--range=4:1', '--scene=', '--at=1']) {
-    assert.throws(() => run('preview', name, typo), /Invalid argument/)
+    assert.throws(() => run('preview', typo), /Invalid argument/)
   }
   assert.equal(
-    JSON.parse(readFileSync(join(envDir, 'build', 'sequence.json'), 'utf8')).latestPreviewSequence,
+    JSON.parse(readFileSync(join(root, '.edit', 'sequence.json'), 'utf8')).latestPreviewSequence,
     1,
   )
   // Now edit the film to fast Version 2 and publish preview #2 BEFORE #1 finishes!
   writeFileSync(
-    join(root, 'film.rs'),
+    join(root, 'src/main.rs'),
     `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
 pub fn film()->Film{
     Film::new([160,90],[24,1]).scene(Scene::new("fast",6).draw(|f|{
         f.ctx.set_source_rgb(0.1,0.8,0.3);
@@ -491,7 +503,7 @@ pub fn film()->Film{
 }
 `,
   )
-  const fastLines = run('preview', name).trim().split('\n')
+  const fastLines = run('preview').trim().split('\n')
   const fastPreview = fastLines[fastLines.length - 1]
   assert.ok(existsSync(fastPreview))
 
@@ -501,31 +513,32 @@ pub fn film()->Film{
   assert.match(slowStderr, /Stale preview skipped/)
 
   // Previews folder must contain ONLY preview #2 — preview #1 was rejected!
-  const publishedFiles = readdirSync(join(envDir, 'previews'))
+  const publishedFiles = readdirSync(join(root, 'previews'))
   assert.equal(publishedFiles.length, 1)
   assert.match(publishedFiles[0], /^000002-/)
 
   // Report must still belong to preview #2 (not overwritten by stale #1)
   const reportAfterRace = JSON.parse(
-    readFileSync(join(envDir, 'build', name, 'report.json'), 'utf8'),
+    readFileSync(join(root, '.edit', 'report.json'), 'utf8'),
   ) as BuildReport
   assert.equal(reportAfterRace.sequence, 2)
   assert.equal(reportAfterRace.published, true)
 
   // Export with --require-previewed succeeds because inputs match preview #2
-  const exportLines = run('export', name, '--require-previewed').trim().split('\n')
+  const exportLines = run('export', '--require-previewed').trim().split('\n')
   const exportFile = exportLines[exportLines.length - 1]
   assert.ok(existsSync(exportFile))
   const exportReport = JSON.parse(
-    readFileSync(join(envDir, 'build', name, 'report.json'), 'utf8'),
+    readFileSync(join(root, '.edit', 'report.json'), 'utf8'),
   ) as BuildReport
   assert.equal(exportReport.latestPreview.matchesInputs, true)
   assert.equal(exportReport.latestPreview.fullFilm, true)
 
   // Modify film without re-previewing -> --require-previewed must reject!
   writeFileSync(
-    join(root, 'film.rs'),
+    join(root, 'src/main.rs'),
     `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
 pub fn film()->Film{
     Film::new([160,90],[24,1]).scene(Scene::new("fast",6).draw(|f|{
         f.ctx.set_source_rgb(0.1,0.3,0.8);
@@ -536,21 +549,14 @@ pub fn film()->Film{
 `,
   )
   assert.throws(
-    () => run('export', name, '--require-previewed'),
+    () => run('export', '--require-previewed'),
     /changed since the last published preview/,
   )
 })
 
 test('a fractional-rate source seeks to the same picture as sequential rendering', (t) => {
-  const name = 'test-' + randomUUID()
-  const temp = mkdtempSync(join(tmpdir(), 'edit-seek-'))
+  const { root, run, temp } = project(t)
   const clip = join(temp, 'ntsc.mkv')
-  const run = (...args: string[]) =>
-    execFileSync(cli, args, { env: isolatedEnv(temp), encoding: 'utf8' })
-  t.after(() => {
-    rmSync(temp, { recursive: true, force: true })
-    rmSync(join('films', name), { recursive: true, force: true })
-  })
   execFileSync('ffmpeg', [
     '-v',
     'error',
@@ -564,9 +570,9 @@ test('a fractional-rate source seeks to the same picture as sequential rendering
     '30',
     clip,
   ])
-  run('new', name, clip)
+  run('init', root, clip)
   const sample = (indices: string) => {
-    const { stills } = JSON.parse(run('stills', name, '--at=' + indices))
+    const { stills } = JSON.parse(run('stills', '--at=' + indices))
     return execFileSync('ffmpeg', [
       '-v',
       'error',
@@ -605,19 +611,12 @@ test('a fractional-rate source seeks to the same picture as sequential rendering
 })
 
 test('a panic during drawing identifies the scene and leaves no partial preview', (t) => {
-  const name = 'test-' + randomUUID()
-  const temp = mkdtempSync(join(tmpdir(), 'edit-draw-'))
-  const root = join('films', name)
-  const run = (...args: string[]) =>
-    execFileSync(cli, args, { env: isolatedEnv(temp), stdio: 'pipe' })
-  t.after(() => {
-    rmSync(temp, { recursive: true, force: true })
-    rmSync(root, { recursive: true, force: true })
-  })
-  run('new', name)
+  const { root, run } = project(t)
+  run('init', root)
   writeFileSync(
-    join(root, 'film.rs'),
+    join(root, 'src/main.rs'),
     `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
 pub fn film() -> Film {
     Film::new([160, 90], [24, 1]).scene(Scene::new("opening", 5).draw(|f| {
         if f.frame == 2 { panic!("bad drawing"); }
@@ -626,61 +625,45 @@ pub fn film() -> Film {
 }
 `,
   )
-  assert.throws(() => run('preview', name), /bad drawing/)
-  const report = JSON.parse(readFileSync(join(temp, 'build', name, 'report.json'), 'utf8'))
+  assert.throws(() => run('preview'), /bad drawing/)
+  const report = JSON.parse(readFileSync(join(root, '.edit', 'report.json'), 'utf8'))
   assert.equal(report.failure.stage, 'render')
   assert.equal(report.failure.scene, 'opening')
   assert.equal(report.failure.frame, 2)
-  assert.deepEqual(readdirSync(join(temp, 'previews')), [])
+  assert.deepEqual(readdirSync(join(root, 'previews')), [])
 })
 
 test('editing an imported module during rendering leaves a failed publish check', (t) => {
-  const name = 'test-' + randomUUID()
-  const temp = mkdtempSync(join(tmpdir(), 'edit-change-'))
-  const root = join('films', name)
-  const run = (...args: string[]) =>
-    execFileSync(cli, args, { env: isolatedEnv(temp), stdio: 'pipe' })
-  t.after(() => {
-    rmSync(temp, { recursive: true, force: true })
-    rmSync(root, { recursive: true, force: true })
-  })
-  run('new', name)
-  writeFileSync(join(root, 'helper.rs'), 'pub const VALUE: u64 = 1;')
+  const { root, run } = project(t)
+  run('init', root)
+  writeFileSync(join(root, 'src/helper.rs'), 'pub const VALUE: u64 = 1;')
   writeFileSync(
-    join(root, 'film.rs'),
+    join(root, 'src/main.rs'),
     `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
 mod helper;
 pub fn film() -> Film {
     Film::new([160,90],[24,1]).scene(Scene::new("opening",3).draw(|f|{
         if f.frame == helper::VALUE {
-            std::fs::write("films/${name}/helper.rs","pub const VALUE: u64 = 2;")?;
+            std::fs::write("src/helper.rs","pub const VALUE: u64 = 2;")?;
         }
         Ok(())
     }))
 }`,
   )
-  run('preview', name)
-  const report = JSON.parse(readFileSync(join(temp, 'build', name, 'report.json'), 'utf8'))
+  run('preview')
+  const report = JSON.parse(readFileSync(join(root, '.edit', 'report.json'), 'utf8'))
   assert.equal(report.status, 'stale')
   assert.equal(report.published, false)
   assert.equal(report.checks.at(-1).name, 'publish')
   assert.equal(report.checks.at(-1).status, 'failed')
   assert.equal(report.checks.at(-1).detail, report.failure.message)
-  assert.deepEqual(readdirSync(join(temp, 'previews')), [])
+  assert.deepEqual(readdirSync(join(root, 'previews')), [])
 })
 
 test('deep audio trims preserve the pulse and a one-frame AAC excerpt verifies', (t) => {
-  const name = 'test-' + randomUUID()
-  const temp = mkdtempSync(join(tmpdir(), 'edit-trim-'))
-  const root = join('films', name)
-  const run = (...args: string[]) =>
-    execFileSync(cli, args, { env: isolatedEnv(temp), encoding: 'utf8' })
-  t.after(() => {
-    rmSync(root, { recursive: true, force: true })
-    rmSync(temp, { recursive: true, force: true })
-    rmSync(join('output/films', name), { recursive: true, force: true })
-  })
-  run('new', name)
+  const { root, run } = project(t)
+  run('init', root)
   execFileSync('ffmpeg', [
     '-v',
     'error',
@@ -691,8 +674,9 @@ test('deep audio trims preserve the pulse and a one-frame AAC excerpt verifies',
     join(root, 'assets', 'pulse.wav'),
   ])
   writeFileSync(
-    join(root, 'film.rs'),
+    join(root, 'src/main.rs'),
     `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
 pub fn film()->Film {
     let mut track=Track::new("pulse",0,60);
     track.from=420;
@@ -700,9 +684,9 @@ pub fn film()->Film {
         .scene(Scene::new("only",60).draw(|_|Ok(()))).audio(track)
 }`,
   )
-  const file = run('export', name).trim().split('\n').at(-1)!
+  const file = run('export').trim().split('\n').at(-1)!
   const pulse = firstPulseSample(decodeMonoPcm(file))
   assert.ok(Math.abs(pulse - 9600) < 120, 'pulse at ' + pulse)
-  const short = run('preview', name, '--range=12:13').trim().split('\n').at(-1)!
+  const short = run('preview', '--range=12:13').trim().split('\n').at(-1)!
   assert.ok(existsSync(short))
 })

@@ -1,0 +1,3 @@
+# Plain Cargo builds stay local. The Edit CLI enables the shared cache.
+[build]
+target-dir = ".edit/target"

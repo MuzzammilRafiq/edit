@@ -1,0 +1,10 @@
+# Rebuilt by Edit
+/.edit/
+/previews/
+/output/
+/target/
+
+# Recordings are usually too large for Git. Back them up separately.
+/assets/footage/
+
+.DS_Store

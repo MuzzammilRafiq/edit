@@ -1,6 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import {
-  realpathSync,
   mkdtempSync,
   mkdirSync,
   renameSync,
@@ -11,24 +10,22 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { expect, test } from '@playwright/test'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 
 const workspace = mkdtempSync(join(tmpdir(), 'edit-monitor-'))
-const previews = join(workspace, '.edit/previews')
+const previews = join(workspace, 'previews')
 let server: ChildProcess
 let url: string
 
 test.beforeAll(async () => {
+  execFileSync(resolve('build/cargo/debug/edit'), ['init', workspace])
   mkdirSync(previews, { recursive: true })
-  server = spawn(resolve('build/cargo/debug/edit-server'), [], {
+  server = spawn(resolve('build/cargo/debug/edit'), ['play', '--port=0'], {
     cwd: workspace,
-    env: { ...process.env, EDIT_PORT: '0' },
   })
   url = await new Promise<string>((resolve, reject) => {
     server.once('error', reject)
     server.once('exit', () => reject(new Error('Server unavailable')))
-    server.stdout!.once('data', (chunk) => resolve(chunk.toString().split(' ')[1]))
+    server.stdout!.once('data', (chunk) => resolve(chunk.toString().trim().split(' ').at(-1)))
   })
 })
 test.afterAll(() => {
@@ -92,30 +89,6 @@ test('only playback is exposed and completed renders replace the preview automat
   await expect(page.locator('textarea,input[type=file]')).toHaveCount(0)
 })
 
-test('MCP advertises the workflow and preview location with no tools', async () => {
-  const client = new Client({ name: 'edit-test', version: '1.0' })
-  await client.connect(new StreamableHTTPClientTransport(new URL('mcp', url)))
-  try {
-    expect(client.getServerCapabilities()?.tools).toBeUndefined()
-    const { resources } = await client.listResources()
-    expect(resources.map((r) => r.uri)).toEqual([
-      'skill://edit-preview/SKILL.md',
-      'edit://preview/current',
-    ])
-    const { contents } = await client.readResource({ uri: 'edit://preview/current' })
-    expect(JSON.parse(String(contents[0].text))).toMatchObject({
-      previewUrl: url,
-      directory: realpathSync(previews),
-    })
-    const skill = await client.readResource({ uri: 'skill://edit-preview/SKILL.md' })
-    expect(String(skill.contents[0].text)).toContain('npm run film -- probe')
-    expect(String(skill.contents[0].text)).toContain('npm run film -- stills')
-    expect(String(skill.contents[0].text)).toContain('library/guides/films.md')
-  } finally {
-    await client.close()
-  }
-})
-
 test('source files, temporary files and symlinks are excluded', async ({ request }) => {
   writeFileSync(join(workspace, 'source.mp4'), 'private')
   writeFileSync(join(previews, '.staging.mp4'), 'partial')
@@ -125,9 +98,5 @@ test('source files, temporary files and symlinks are excluded', async ({ request
   }
   const { name } = await (await request.get(url + 'api/preview')).json()
   expect(['link.mp4', '.staging.mp4']).not.toContain(name)
-  const response = await request.post(url + 'mcp', {
-    headers: { Origin: 'https://untrusted.invalid', Accept: 'application/json, text/event-stream' },
-    data: { jsonrpc: '2.0', method: 'resources/list', id: 1, params: {} },
-  })
-  expect(response.status()).toBe(403)
+  expect((await request.get(url + 'Cargo.toml')).status()).toBe(404)
 })

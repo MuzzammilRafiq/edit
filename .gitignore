@@ -8,3 +8,11 @@
 /library/references/
 /library/legacy/
 /output/
+/playground/
+
+# Local compiler and browser test output
+target/
+*.tsbuildinfo
+/playwright-report/
+/test-results/
+/blob-report/

@@ -1,6 +1,14 @@
 [workspace]
-members = ["server", "engine", "cli"]
+members = ["cli", "engine", "film", "server"]
+exclude = ["examples"]
 resolver = "3"
+
+# Keep line numbers in panics without gigabytes of debug data.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.dev.package.sha2]
 opt-level = 3

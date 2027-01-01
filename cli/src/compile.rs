@@ -1,148 +1,191 @@
-//! Compile trusted local film code into a private executable per build.
-//! Concurrent previews must never share a writable binary.
-use crate::state::Build;
+//! Build a project with Cargo, then run a private copy of its program.
+//! A later build replaces Cargo's copy, so concurrent renders never share one.
 use anyhow::{Context, Result, bail, ensure};
+use edit_film::host::{Build, Job, Options, read};
 use serde_json::{Value, json};
 use std::{
-    env, fs,
+    fs,
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, Stdio},
+    thread,
 };
 
-pub fn launch(build: &mut Build, name: &str, options: super::Options) -> Result<ExitCode> {
+pub fn launch(build: &mut Build, options: Options) -> Result<ExitCode> {
     build.step("compile");
     let dir = build.dir.join(format!("run-{}", std::process::id()));
-    fs::create_dir(&dir)?;
-    let result = compile_and_run(build, name, options, &dir);
+    fs::create_dir_all(&dir)?;
+    let result = compile_and_run(build, options, &dir);
     let _ = fs::remove_dir_all(dir);
     result
 }
 
-fn compile_and_run(
-    build: &mut Build,
-    name: &str,
-    options: super::Options,
-    dir: &Path,
-) -> Result<ExitCode> {
-    let dir = dir.canonicalize()?;
-    let entry = Path::new("films").join(name).join("film.rs");
-    build.location["file"] = json!(entry);
-    let source = dir.join("main.rs");
-    let exe = dir.join("film");
-    let deps = dir.join("film.d");
-    fs::write(
-        &source,
-        format!(
-            r#"#[path = {:?}] mod project;
-fn main() -> edit_film::Result<()> {{ edit_film::execute(project::film) }}
-"#,
-            entry.canonicalize().context("Missing film.rs")?
-        ),
-    )?;
-    let profile = env::current_exe()?.parent().unwrap().to_owned();
-    let lib = profile.join("libedit_film.rlib");
-    ensure!(
-        lib.exists(),
-        "Build the CLI and film library together with sh scripts/cargo.sh build -p edit-film"
-    );
-    let mut cmd = Command::new(env!("EDIT_RUSTC"));
-    cmd.args([
-        "--edition=2024",
-        "--crate-name",
-        "film",
-        "--error-format=json",
-        "--extern",
-    ])
-    .arg(format!("edit_film={}", lib.display()))
-    .arg("-L")
-    .arg(format!("dependency={}", profile.join("deps").display()))
-    .arg("--emit")
-    .arg(format!(
-        "link={},dep-info={}",
-        exe.display(),
-        deps.display()
-    ))
-    .arg(&source);
-    // Cargo may place dependencies together in deps/ or in per-crate output directories.
-    if !profile.join("deps").exists() {
-        for package in fs::read_dir(profile.join("build"))? {
-            let package = package?;
-            if !package.file_type()?.is_dir() {
-                continue;
-            }
-            for unit in fs::read_dir(package.path())? {
-                let out = unit?.path().join("out");
-                if out.is_dir() {
-                    cmd.arg("-L").arg(format!("dependency={}", out.display()));
-                }
-            }
-        }
+/// Rustup installs are often missing from the PATH that an agent's shell sees.
+fn cargo() -> Command {
+    let found = std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("cargo").is_file()));
+    let home = std::env::home_dir().unwrap_or_default().join(".cargo/bin");
+    if found || !home.join("cargo").is_file() {
+        return Command::new("cargo");
     }
-    for path in env::split_paths(env!("EDIT_LINK_DIRS")) {
-        if !path.as_os_str().is_empty() {
-            cmd.arg("-L").arg(path);
-        }
-    }
-    if matches!(build.report["mode"].as_str(), Some("preview" | "export")) {
-        cmd.args(["-C", "opt-level=2"]);
-    }
+    // Cargo also has to find rustc next to it.
+    let mut path = std::env::var_os("PATH").unwrap_or_default();
+    path.push(":");
+    path.push(&home);
+    let mut cmd = Command::new(home.join("cargo"));
+    cmd.env("PATH", path);
+    cmd
+}
+
+/// Cargo's dependency file is one line, `program: source source`, with escaped spaces.
+fn sources(file: &Path) -> Result<Vec<PathBuf>> {
+    let text = fs::read_to_string(file).with_context(|| format!("Reading {}", file.display()))?;
+    let (_, list) = text
+        .split_once(": ")
+        .context("Missing film dependency information")?;
+    Ok(list
+        .trim_end()
+        .replace("\\ ", "\0")
+        .split(' ')
+        .map(|path| PathBuf::from(path.replace('\0', " ")))
+        .collect())
+}
+
+fn compile_and_run(build: &mut Build, options: Options, dir: &Path) -> Result<ExitCode> {
     let started = std::time::SystemTime::now();
-    let output = cmd.output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let mut diagnostics = String::new();
-        for error in stderr
-            .lines()
-            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
-        {
-            if error["level"] != "error" {
-                continue;
-            }
+    let manifest = Path::new("Cargo.toml").canonicalize()?;
+    let mut child = cargo()
+        // Cargo can reuse a same-named workspace binary from a different
+        // folder in the shared build directory. Give only the final crate a
+        // project-specific fingerprint, leaving dependencies shareable.
+        .env(
+            "CARGO_BUILD_BUILD_DIR",
+            std::env::var_os("CARGO_BUILD_BUILD_DIR")
+                .unwrap_or_else(|| "{cargo-cache-home}/edit".into()),
+        )
+        .args(["rustc", "--message-format=json", "--"])
+        .arg(format!("-Cmetadata={}", manifest.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Cannot run cargo. Install Rust from https://rustup.rs")?;
+    // Show progress while keeping the text for the report.
+    let stderr = BufReader::new(child.stderr.take().unwrap());
+    let log = thread::spawn(move || {
+        let mut log = String::new();
+        for line in stderr.lines().map_while(Result::ok) {
+            eprintln!("{line}");
+            log.push_str(&line);
+            log.push('\n');
+        }
+        log
+    });
+    let mut stdout = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut stdout)?;
+    let success = child.wait()?.success();
+    let log = log.join().unwrap_or_default();
+
+    let mut diagnostics = String::new();
+    let mut programs = Vec::new();
+    let mut generated = Vec::new();
+    for message in stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        if let Some(dir) = message["out_dir"].as_str() {
+            generated.push(PathBuf::from(dir));
+        }
+        let ours = message["manifest_path"].as_str().map(Path::new) == Some(&manifest);
+        if let Some(path) = message["executable"].as_str().filter(|_| ours) {
+            programs.push((
+                PathBuf::from(path),
+                message["target"]["name"].as_str().unwrap().to_owned(),
+            ));
+        }
+        let detail = &message["message"];
+        let text = detail["rendered"].as_str().unwrap_or_default();
+        if detail["level"] == "error" {
             if build.location["line"].is_null()
-                && let Some(span) = error["spans"]
+                && let Some(span) = detail["spans"]
                     .as_array()
                     .and_then(|s| s.iter().find(|v| v["is_primary"] == true))
             {
-                build.location = json!({"file":span["file_name"],"line":span["line_start"],"column":span["column_start"]});
+                build.location = json!({
+                    "file": span["file_name"],
+                    "line": span["line_start"],
+                    "column": span["column_start"],
+                });
             }
-            if let Some(text) = error["rendered"].as_str() {
-                diagnostics.push_str(text);
-            }
+            diagnostics.push_str(text);
+        } else if ours {
+            eprint!("{text}");
         }
-        if diagnostics.is_empty() {
-            bail!("{stderr}")
-        }
-        bail!("{diagnostics}")
     }
-    // rustc writes a separate empty target for each module and include file.
-    let paths: Vec<PathBuf> = fs::read_to_string(deps)?
-        .lines()
-        .filter_map(|line| line.strip_suffix(':'))
-        .map(|line| PathBuf::from(line.replace("\\ ", " ")))
-        .filter(|path| path != &source)
-        .collect();
+    if !success {
+        bail!(
+            "{}",
+            if diagnostics.is_empty() {
+                log
+            } else {
+                diagnostics
+            }
+        )
+    }
     ensure!(
-        paths.contains(&entry.canonicalize()?),
-        "Missing film dependency information"
+        programs.len() == 1,
+        "Expected one program in this project, found {}",
+        programs.len()
     );
+    let (program, name) = programs.remove(0);
+    let mut paths = sources(&program.with_extension("d"))?;
+    // Cargo also lists directory and absent-file watches from build scripts.
+    // The generated files actually included in the binary are hashed below.
+    paths.retain(|path| path.is_file());
+    paths.extend([manifest.with_file_name("Cargo.lock"), manifest]);
+    let private = dir.join("film");
+    fs::copy(&program, &private)?;
+    build.report["film"] = json!(name);
     build.complete(None);
+
     let request = dir.join("request.json");
-    let job = super::Job {
+    let job = Job {
         report: build.report.clone(),
         paths,
+        generated,
         options,
         started,
     };
     fs::write(&request, serde_json::to_vec(&job)?)?;
     build.step("execute");
-    let status = Command::new(exe).arg(request).status()?;
+    let status = Command::new(private.canonicalize()?)
+        .arg(request)
+        .status()?;
     if status.success() {
         return Ok(ExitCode::SUCCESS);
     }
-    let recorded = crate::state::read(&build.dir.join("report.json"))?;
+    let recorded = read(&build.dir.join("report.json"))?;
     if recorded["sequence"] == build.report["sequence"] && recorded["status"] == "failed" {
-        // The child already recorded and printed its diagnostic.
+        // The film already recorded and printed its diagnostic.
         return Ok(ExitCode::FAILURE);
     }
     bail!("Film process failed ({status})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dependency_paths_may_contain_spaces() -> Result<()> {
+        let file = std::env::temp_dir().join(format!("edit-deps-{}.d", std::process::id()));
+        fs::write(&file, "/p/my\\ film: /p/src/main.rs /p/a\\ b/title.rs\n")?;
+        let found = sources(&file)?;
+        fs::remove_file(file)?;
+        assert_eq!(
+            found,
+            [Path::new("/p/src/main.rs"), Path::new("/p/a b/title.rs")]
+        );
+        Ok(())
+    }
 }

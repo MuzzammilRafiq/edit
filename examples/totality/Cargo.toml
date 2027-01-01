@@ -1,0 +1,22 @@
+[package]
+name = "totality"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata.edit]
+
+[dependencies]
+edit-film = { path = "../../film" }
+
+# Stay separate from any Rust workspace above this folder.
+[workspace]
+
+# Drafts and exports use the same optimized build.
+[profile.dev]
+opt-level = 2
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
