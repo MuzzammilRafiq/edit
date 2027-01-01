@@ -6,11 +6,13 @@ This folder is one video, made with Edit. The video is a small Rust program: sce
 |---|---|
 | `src/main.rs` | The video: size, frame rate, files and scene order. Put each drawn scene in its own file next to it. |
 | `assets/` | Original video, sound, images and fonts |
-| `previews/` | Drafts shown in the player. Made by `edit preview`. |
+| `previews/` | Verified drafts made by `edit preview`. Watch with `edit play --files`. |
 | `output/` | Finished videos. Made by `edit export`. |
-| `.edit/` | Reports, stills and build files. Made by `edit`. |
+| `.edit/` | Reports, stills, playback proxies and build files. Made by `edit`. |
 
 Use the [make-video skill](.agents/skills/make-video/SKILL.md) for any work on the video. Run `edit guide` for how to write scenes, cuts, sound and titles, and `edit help` for the commands.
+
+Run `edit play` in a trusted project for live playback. It watches source and assets, compiles on save and refreshes the current frame. Reserve `edit preview` for a verified review file or export approval.
 
 ## Rules
 

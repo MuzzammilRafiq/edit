@@ -2,9 +2,11 @@ import { StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import '@fontsource-variable/inter'
 import './style.css'
+import { Live } from './Live'
 import { Preview } from './Preview'
 
 function Monitor() {
+  const [live, setLive] = useState(false)
   const [latest, setLatest] = useState<string | null>(null)
   const [offline, setOffline] = useState(false)
 
@@ -17,14 +19,17 @@ function Monitor() {
           cache: 'no-store', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]),
         })
         if (!response.ok) throw new Error()
-        const { name } = await response.json()
-        setLatest(name)
+        const { name, live } = await response.json()
         setOffline(false)
+        if (live) {
+          setLive(true)
+          return
+        }
+        setLatest(name)
       } catch {
         if (!controller.signal.aborted) setOffline(true)
-      } finally {
-        if (!controller.signal.aborted) timer = setTimeout(refresh, 1000)
       }
+      if (!controller.signal.aborted) timer = setTimeout(refresh, 1000)
     }
     void refresh()
     return () => { controller.abort(); clearTimeout(timer) }
@@ -33,7 +38,7 @@ function Monitor() {
   return <main>
     <section aria-label="Video preview">
       <header><img src="/mark.svg" alt="" width="23" height="22"/>Edit <span>Preview</span></header>
-      {latest ? <Preview name={latest}/> :
+      {live ? <Live/> : latest ? <Preview name={latest}/> :
         <div className="waiting">
           <div>
             <strong>Waiting for a preview</strong>

@@ -1,4 +1,5 @@
 //! Native Cairo stage. A new surface per frame prevents state leaking across cuts.
+use crate::proxy::Proxies;
 use crate::{Film, media::Assets, motion, state::Build};
 use anyhow::{Context, Result, ensure};
 use cairo::{FontFace, Format, ImageSurface};
@@ -17,6 +18,7 @@ struct Decoder {
 }
 pub struct Stage<'a> {
     plan: &'a Film,
+    proxies: Option<&'a Proxies>,
     assets: &'a Assets,
     pub width: i32,
     pub height: i32,
@@ -123,6 +125,7 @@ impl<'a> Stage<'a> {
             .map(|n| if full { n as i32 } else { (n / 4 * 2) as i32 });
         let mut stage = Self {
             plan,
+            proxies: None,
             assets,
             width,
             height,
@@ -154,12 +157,50 @@ impl<'a> Stage<'a> {
         Ok(stage)
     }
 
+    pub fn live(&mut self, proxies: &'a Proxies) {
+        self.proxies = Some(proxies);
+        let scale = (960.0 / self.width.max(self.height) as f64).min(1.);
+        self.width = (self.width as f64 * scale).round().max(1.) as i32;
+        self.height = (self.height as f64 * scale).round().max(1.) as i32;
+    }
+
     pub fn clear_decoders(&self) {
         self.decoders.borrow_mut().clear();
     }
 
     fn video(&self, id: &str, seconds: f64) -> Result<ImageSurface> {
-        let &[w, h] = self.assets.dimensions.get(id).context("Unknown video")?;
+        // Custom drawing code may inspect a surface's original pixel dimensions.
+        self.decode(id, seconds, false, false)
+    }
+
+    fn clip(&self, id: &str, seconds: f64) -> Result<ImageSurface> {
+        if self.proxies.is_none() {
+            return self.video(id, seconds);
+        }
+        self.decode(id, seconds, true, false).or_else(|error| {
+            eprintln!("Retrying original software decode: {error:#}");
+            self.clear_decoders();
+            self.decode(id, seconds, true, true)
+        })
+    }
+
+    fn decode(
+        &self,
+        id: &str,
+        seconds: f64,
+        preview: bool,
+        software: bool,
+    ) -> Result<ImageSurface> {
+        let original = *self.assets.dimensions.get(id).context("Unknown video")?;
+        let video = self
+            .proxies
+            .filter(|_| preview)
+            .and_then(|p| p.videos.get(id));
+        let [w, h] = video.map_or(original, |v| v.size);
+        let file = video
+            .filter(|_| !software)
+            .map_or(&self.assets.files[id], |v| v.path());
+        let proxy = file != &self.assets.files[id];
         ensure!(
             seconds.is_finite() && seconds >= 0.,
             "Invalid video timestamp"
@@ -170,7 +211,13 @@ impl<'a> Stage<'a> {
         // Keep two independent cursors for dissolves between points in one take.
         // Most recently used cursor is last. Prefer an exact match, then the
         // closest forward read before opening another decoder.
-        let pool = streams.entry(id.to_owned()).or_default();
+        let pool = streams
+            .entry(if preview {
+                format!("live:{id}:{proxy}")
+            } else {
+                id.to_owned()
+            })
+            .or_default();
         let candidate = pool
             .iter()
             .enumerate()
@@ -193,34 +240,46 @@ impl<'a> Stage<'a> {
                 pool.remove(0);
             }
             // Preserve the source timestamp grid when seeking into long takes.
-            let seek = (seconds.floor() - 1.).max(0.);
+            let seek = if proxy {
+                (seconds - 0.1).max(0.)
+            } else {
+                (seconds.floor() - 1.).max(0.)
+            };
+            let mut cmd = Command::new("ffmpeg");
+            if preview && !proxy && !software {
+                cmd.args(["-hwaccel", "auto"]);
+            }
+            let mut filter =
+                format!("fps={n}/{d}:round=near:eof_action=pass,trim=start_pts={index}");
+            if original != [w, h] && !proxy {
+                filter.push_str(&format!(",scale={w}:{h}:flags=fast_bilinear"));
+            }
             let process = crate::ffmpeg::Process::start(
-                Command::new("ffmpeg")
-                    .args([
-                        "-v",
-                        "error",
-                        "-nostdin",
-                        "-copyts",
-                        "-start_at_zero",
-                        "-ss",
-                        &seek.to_string(),
-                        "-i",
-                    ])
-                    .arg(&self.assets.files[id])
-                    .args([
-                        "-an",
-                        "-fps_mode",
-                        "passthrough",
-                        "-vf",
-                        &format!("fps={n}/{d}:round=near:eof_action=pass,trim=start_pts={index}"),
-                        "-pix_fmt",
-                        "bgra",
-                        "-f",
-                        "rawvideo",
-                        "pipe:1",
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped()),
+                cmd.args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-copyts",
+                    "-start_at_zero",
+                    "-ss",
+                    &seek.to_string(),
+                    "-i",
+                ])
+                .arg(file)
+                .args([
+                    "-an",
+                    "-fps_mode",
+                    "passthrough",
+                    "-vf",
+                    &filter,
+                    "-pix_fmt",
+                    "bgra",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped()),
             )?;
             pool.push(Decoder {
                 process,
@@ -258,17 +317,22 @@ impl<'a> Stage<'a> {
     }
 
     pub fn paint(&self, build: &mut Build, index: u64) -> Result<ImageSurface> {
+        Ok(self.compose(build, index, false)?.0)
+    }
+
+    /// A simple cut can go straight to the monitor's GPU for fitting and
+    /// compositing. Rust draw callbacks always see the complete Cairo scene.
+    pub fn compose(
+        &self,
+        build: &mut Build,
+        index: u64,
+        direct: bool,
+    ) -> Result<(ImageSurface, u32)> {
         let scene = &self.plan.scenes[self.plan.scenes.partition_point(|s| s.end <= index)];
         if index == scene.start {
             self.decoders.borrow_mut().clear();
         }
         build.location = serde_json::json!({"frame":index,"scene":scene.id});
-        let surface = ImageSurface::create(Format::ARgb32, self.width, self.height)?;
-        let ctx = cairo::Context::new(&surface)?;
-        ctx.set_source_rgb(0., 0., 0.);
-        ctx.paint()?;
-        let [width, height] = self.plan.size.map(f64::from);
-        ctx.scale(self.width as f64 / width, self.height as f64 / height);
         let [n, d] = self.plan.rate;
         let secs = |f: f64| f * d as f64 / n as f64;
         let frame = index - scene.start;
@@ -276,6 +340,23 @@ impl<'a> Stage<'a> {
             .clip
             .as_ref()
             .map(|c| secs(c.from as f64 + frame as f64 * c.speed));
+        if direct
+            && scene.draw.is_none()
+            && let Some(c) = &scene.clip
+        {
+            let mode = match c.fit.as_str() {
+                "contain" => 1,
+                "cover" => 2,
+                _ => 0,
+            };
+            return Ok((self.clip(&c.asset, clip_seconds.unwrap())?, mode));
+        }
+        let surface = ImageSurface::create(Format::ARgb32, self.width, self.height)?;
+        let ctx = cairo::Context::new(&surface)?;
+        ctx.set_source_rgb(0., 0., 0.);
+        ctx.paint()?;
+        let [width, height] = self.plan.size.map(f64::from);
+        ctx.scale(self.width as f64 / width, self.height as f64 / height);
         let f = Frame {
             ctx,
             width,
@@ -292,12 +373,12 @@ impl<'a> Stage<'a> {
         if let Some(c) = &scene.clip
             && c.visible
         {
-            f.draw_fit(&f.video(&c.asset, clip_seconds.unwrap())?, &c.fit, 1.)?;
+            f.draw_fit(&self.clip(&c.asset, clip_seconds.unwrap())?, &c.fit, 1.)?;
         }
         if let Some(draw) = scene.draw {
             draw(&f)?;
         }
         f.ctx.status()?;
-        Ok(surface)
+        Ok((surface, 0))
     }
 }

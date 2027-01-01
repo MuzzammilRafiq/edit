@@ -11,6 +11,7 @@ pub fn configure(
     plan: &Plan,
     assets: &Assets,
     [start, end]: [u64; 2],
+    live: bool,
 ) -> Result<bool> {
     let [n, d] = plan.rate;
     let sample = |f: u64| f as u128 * d as u128 * 48000 / n as u128;
@@ -37,7 +38,7 @@ pub fn configure(
         let offset = sample(a) - sample(at);
         let delay = sample(a) - sample(start);
         inputs += 1;
-        let index = inputs;
+        let index = inputs - usize::from(live);
         let mut src = sample(from) + offset;
         let mut count = length;
         let mut tempo = String::new();
@@ -158,17 +159,13 @@ pub fn configure(
         labels.join(""),
         labels.len() + 1
     ));
-    cmd.args([
-        "-filter_complex",
-        &filters.join(";"),
-        "-map",
-        "0:v:0",
-        "-map",
-        "[mix]",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-    ]);
+    cmd.args(["-filter_complex", &filters.join(";")]);
+    if live {
+        cmd.args(["-map", "[mix]", "-f", "f32le", "pipe:1"]);
+    } else {
+        cmd.args([
+            "-map", "0:v:0", "-map", "[mix]", "-c:a", "aac", "-b:a", "192k",
+        ]);
+    }
     Ok(true)
 }

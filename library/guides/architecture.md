@@ -8,9 +8,19 @@
 
 [Build state](../../film/src/state.rs) lives in the project's `.edit/` directory. Sequence numbers prevent late renders from replacing newer drafts. Fingerprints cover the plan, Cargo dependency paths, manifest, lockfile and declared assets. Keep other inputs deterministic.
 
-[The loopback server](../../server/src/lib.rs) serves the embedded player and published media. It never executes film code. Other renderers use the same folder handoff.
+## Live playback
 
-## The handoff
+`edit play` runs trusted project code. The [CLI watcher](../../cli/src/live.rs) checks source, Cargo configuration and asset metadata, debounces saves, and compiles a private film process. The previous process remains available during compilation. Only a successful startup replaces it. Each revision owns its caches. The monitor keeps the last displayed frame and requests its position in the new film. Changes to dependencies outside the project may require restarting the command.
+
+The [film process](../../film/src/live.rs) loads the plan and assets once. It reads requests on a private Unix socket and paints only a requested frame and up to 24 nearby frames while idle. A 96 MiB cache holds at most 120 pictures. The monitor renders at half size with a 960-pixel long-edge cap, reducing resolution again if playback falls behind. For simple clips the monitor fits the decoded pixels over black using WebGL 2 or Canvas 2D. Scenes with drawing callbacks use Cairo for the complete scene so the callbacks can read the underlying picture.
+
+Visible clips use FFmpeg automatic hardware selection with software fallback. Large sources get seekable intraframe proxies in `.edit/proxies/` in the background. The cache key includes source path, size, modification time, dimensions and frame rate. Custom `Frame::video` calls retain original pixel dimensions. Proxies are disposable. Stop playback before clearing them. Verified renders always read original footage.
+
+The [loopback WebSocket](../../server/src/live.rs) accepts only same-origin monitor requests with a revision, kind (0 for normal, 1 for reduced, 2 for audio) and frame number. The [monitor](../../web/src/playback.ts) keeps one request in flight and discards replies from before the latest seek. Picture packets contain three little-endian 32-bit integers (width, height, fit) and BGRA pixels. Audio packets carry stereo float samples at 48 kHz from a continuous FFmpeg mix. Web Audio schedules them on its clock. Silent films use a monotonic clock. Live playback skips full-file hashing and boundary checks and never updates review state.
+
+## File playback and other renderers
+
+`edit play --files` serves completed media without running the film. It can run alongside a live monitor on a different port.
 
 [Preview discovery](../../server/src/preview.rs) checks the immediate children of `previews/` in the project root. A nonempty regular file is eligible if it starts with an ASCII letter or digit, contains only ASCII letters, digits, dots, underscores and hyphens, and ends in `.mp4` or `.webm`. The newest modification time wins, with filename order breaking ties. Use a fresh filename and current modification time for each version. Older versions remain accessible until removed.
 

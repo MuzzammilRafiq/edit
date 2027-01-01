@@ -51,7 +51,7 @@ fn sources(file: &Path) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
-fn compile_and_run(build: &mut Build, options: Options, dir: &Path) -> Result<ExitCode> {
+pub fn prepare(build: &mut Build, options: Options, dir: &Path) -> Result<Command> {
     let started = std::time::SystemTime::now();
     let manifest = Path::new("Cargo.toml").canonicalize()?;
     let mut child = cargo()
@@ -157,10 +157,15 @@ fn compile_and_run(build: &mut Build, options: Options, dir: &Path) -> Result<Ex
         started,
     };
     fs::write(&request, serde_json::to_vec(&job)?)?;
+    let mut command = Command::new(private.canonicalize()?);
+    command.arg(request);
+    Ok(command)
+}
+
+fn compile_and_run(build: &mut Build, options: Options, dir: &Path) -> Result<ExitCode> {
+    let mut command = prepare(build, options, dir)?;
     build.step("execute");
-    let status = Command::new(private.canonicalize()?)
-        .arg(request)
-        .status()?;
+    let status = command.status()?;
     if status.success() {
         return Ok(ExitCode::SUCCESS);
     }

@@ -83,7 +83,7 @@ pub fn movie(
         "-i",
         "pipe:0",
     ]);
-    let audio = audio::configure(&mut cmd, plan, assets, range)?;
+    let audio = audio::configure(&mut cmd, plan, assets, range, false)?;
     let mut encoder = crate::ffmpeg::Process::start(
         cmd.args([
             "-c:v",

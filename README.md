@@ -4,8 +4,8 @@ Video editing is programming. In Edit, each film is a small Rust program. You de
 
 1. **Direct.** Tell your agent what you want, with or without footage.
 2. **Write.** The agent edits `src/main.rs`. Scenes play in order, and each one sets its length in frames and has a clip, a drawing function or both.
-3. **Preview.** The film command renders a half-size copy and verifies it. The player picks it up automatically.
-4. **Deliver.** The agent exports at full resolution from the same code and the original media.
+3. **Preview.** Leave `edit play` running. Changes recompile automatically and the player requests frames at the playhead.
+4. **Deliver.** Review a verified draft, then export at full resolution from the same code and original media.
 
 ## What Edit is and is not
 
@@ -33,12 +33,10 @@ Once built, create more projects anywhere with
 ```sh
 edit init my-film path/to/take.mp4
 cd my-film
-edit check
-edit preview
 edit play
 ```
 
-Open the address printed by the last command. Leave it running while the agent works. Omit the footage to start with a title card. With footage, Edit copies the files into `assets/` and plays the videos in order. Back up recordings separately because Git ignores `assets/footage/`.
+**Only run `edit play` in trusted projects.** It compiles and runs Rust code automatically on save. Open the address printed by the last command. Leave it running while the agent works. Omit the footage to start with a title card. With footage, Edit copies the files into `assets/` and plays the videos in order. Back up recordings separately because Git ignores `assets/footage/`.
 
 ## Inside a film
 
@@ -51,8 +49,13 @@ Each folder is a standalone Cargo project. [AGENTS.md](template/AGENTS.md) and t
 | `edit check` | Compile and draw scene boundaries |
 | `edit stills --at=0,24` | Save full-size PNGs in `.edit/stills/` |
 | `edit preview` | Publish a verified draft in `previews/` |
-| `edit play` | Serve this project's player on loopback |
+| `edit play` | Watch the film and stream live frames and sound on loopback |
+| `edit play --files` | Play completed drafts from `previews/` without executing the film |
 | `edit export --require-previewed` | Write a full-resolution file to `output/` if the latest full preview matches |
+
+Live playback uses a bounded frame cache, lower-resolution footage proxies in `.edit/proxies/` and a short lookahead. Scrubbing requests the latest position. A failed compilation leaves the previous version available. Slow effects can drop frames during playback. Pause to see the selected frame at normal monitor resolution.
+
+For a verified review file, run `edit preview` and open the address from `edit play --files`. Live playback does not count toward `--require-previewed`. The full preview and export commands always use the original assets.
 
 Use `--range=24:48` for frames 24 through 47 or `--scene=ID` for one scene. A preview check cannot tell whether anyone watched it. Look in `.edit/report.json` for diagnostics.
 
@@ -64,6 +67,6 @@ This alpha uses an absolute path to this checkout's `film/` library. Changes to 
 
 Run `npm run build` to rebuild the CLI and embedded player, `npm run dev` for UI development, or `npm test` for Rust, film integration and Chrome playback tests.
 
-From [Umbra](examples/umbra/src/main.rs) or [Totality](examples/totality/src/main.rs), run `edit preview` and `edit play`. Umbra draws an eclipse in code. Totality cuts a NASA recording into three scenes.
+From [Umbra](examples/umbra/src/main.rs) or [Totality](examples/totality/src/main.rs), run `edit play`. Umbra draws an eclipse in code. Totality cuts a NASA recording into three scenes.
 
 See the [architecture guide](library/guides/architecture.md) and [engine credits](library/guides/engine.md).

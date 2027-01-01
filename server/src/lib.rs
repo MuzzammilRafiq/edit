@@ -1,4 +1,5 @@
-//! The player. It serves finished previews from one project and never runs film code.
+//! Loopback monitor for a live film or a directory of completed previews.
+pub mod live;
 mod preview;
 
 use axum::{
@@ -22,16 +23,16 @@ include!(concat!(env!("OUT_DIR"), "/web.rs"));
 const PORT: u16 = 4317;
 
 /// Serve a project until stopped. Without a port, use the first free one from 4317.
-pub fn play(root: PathBuf, port: Option<u16>) -> Result<()> {
-    tokio::runtime::Runtime::new()?.block_on(serve(root, port))
+pub fn play(root: PathBuf, port: Option<u16>, start: Option<fn(live::Publisher)>) -> Result<()> {
+    tokio::runtime::Runtime::new()?.block_on(serve(root, port, start))
 }
 
-async fn serve(root: PathBuf, port: Option<u16>) -> Result<()> {
+async fn serve(root: PathBuf, port: Option<u16>, start: Option<fn(live::Publisher)>) -> Result<()> {
     let ports = port.map_or(PORT..=PORT + 20, |p| p..=p);
     let mut listener = None;
     // An earlier port may have become free since this project started.
     for port in ports.clone() {
-        if port != 0 && playing(port, &root) {
+        if port != 0 && playing(port, &root, start.is_some()) {
             println!("Already playing at http://127.0.0.1:{port}/");
             return Ok(());
         }
@@ -43,7 +44,7 @@ async fn serve(root: PathBuf, port: Option<u16>) -> Result<()> {
                 break;
             }
             Err(e) if e.kind() == ErrorKind::AddrInUse => {
-                if playing(port, &root) {
+                if playing(port, &root, start.is_some()) {
                     println!("Already playing at http://127.0.0.1:{port}/");
                     return Ok(());
                 }
@@ -58,12 +59,20 @@ async fn serve(root: PathBuf, port: Option<u16>) -> Result<()> {
         root.display(),
         listener.local_addr()?
     );
-    let project = root.display().to_string();
-    let app = Router::new()
+    let project = format!("{} {}", start.is_some(), root.display());
+    let player = if let Some(start) = start {
+        live::routes(start).route(
+            "/api/preview",
+            get(|| async { axum::Json(serde_json::json!({"live": true})) }),
+        )
+    } else {
+        Router::new()
+            .route("/api/preview", get(preview::current))
+            .route("/api/media/{name}", get(preview::media))
+            .with_state(Previews(root.join("previews")))
+    };
+    let app = player
         .route("/api/project", get(|| async { project }))
-        .route("/api/preview", get(preview::current))
-        .route("/api/media/{name}", get(preview::media))
-        .with_state(Previews(root.join("previews")))
         .fallback(file)
         .layer(SetResponseHeaderLayer::overriding(
             "cross-origin-resource-policy".parse().unwrap(),
@@ -73,7 +82,7 @@ async fn serve(root: PathBuf, port: Option<u16>) -> Result<()> {
 }
 
 /// Ask whoever holds a port whether it already plays this project.
-fn playing(port: u16, root: &Path) -> bool {
+fn playing(port: u16, root: &Path, live: bool) -> bool {
     let wait = Duration::from_millis(500);
     let ask = || -> Result<String> {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -87,7 +96,7 @@ fn playing(port: u16, root: &Path) -> bool {
     ask().is_ok_and(|reply| {
         reply
             .split_once("\r\n\r\n")
-            .is_some_and(|(_, body)| body == root.to_string_lossy())
+            .is_some_and(|(_, body)| body == format!("{live} {}", root.display()))
     })
 }
 

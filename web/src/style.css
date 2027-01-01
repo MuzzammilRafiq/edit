@@ -32,7 +32,7 @@ header span { color: #a6a5af; font-size: 13px; font-weight: 450; letter-spacing:
 .waiting strong { font-size: clamp(20px, 2.3vw, 34px); font-weight: 560; letter-spacing: -.048em }
 .waiting p { font-size: clamp(13px, 1.3vw, 16px); margin: 10px 0 0; color: #ece8ee; letter-spacing: -.015em }
 .screen { position: relative; color: #a9a7b1; font-size: 14px }
-.screen video { position: absolute; width: 100%; height: 100%; object-fit: contain; cursor: pointer }
+.screen canvas, .screen video { position: absolute; width: 100%; height: 100%; object-fit: contain; cursor: pointer }
 .transport { display: flex; align-items: center; gap: 14px; margin-top: 12px; font: 12px ui-monospace, monospace; color: #cbc9d1 }
 button { padding: 8px; display: grid; place-items: center; color: inherit; background: none; border: none; cursor: pointer }
 :focus-visible { outline: 2px solid var(--peach); outline-offset: 3px }

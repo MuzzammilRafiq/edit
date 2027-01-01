@@ -3,9 +3,11 @@
 //! runs it with a job file. The project's `main` hands control to `main` here.
 mod audio;
 mod ffmpeg;
+mod live;
 mod media;
 mod options;
 mod plan;
+mod proxy;
 mod render;
 mod stage;
 mod state;
@@ -134,7 +136,10 @@ pub fn main(film: fn() -> Film) -> Result<()> {
     let name = report["film"].as_str().unwrap().to_owned();
     let mode = report["mode"].as_str().unwrap().to_owned();
     let mut build = Build::resume(report)?;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if mode == "live" {
+        return live::run(&mut build, &name, film);
+    }
+    let result = guard(|| {
         run(
             &mut build,
             &name,
@@ -144,8 +149,14 @@ pub fn main(film: fn() -> Film) -> Result<()> {
             film,
             started,
         )
-    }))
-    .unwrap_or_else(|p| {
+    });
+    build.finish(result.as_ref().err())?;
+    result
+}
+
+// A bad draw callback must not kill a live session during speculative painting.
+fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
         Err(anyhow::anyhow!(
             "Film panicked: {}",
             p.downcast_ref::<String>()
@@ -153,7 +164,5 @@ pub fn main(film: fn() -> Film) -> Result<()> {
                 .or_else(|| p.downcast_ref::<&str>().copied())
                 .unwrap_or("unknown error")
         ))
-    });
-    build.finish(result.as_ref().err())?;
-    result
+    })
 }

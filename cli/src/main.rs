@@ -1,6 +1,7 @@
 //! The `edit` command. It creates projects, builds them with Cargo and plays previews.
 mod compile;
 mod init;
+mod live;
 
 use anyhow::{Context, Result, bail, ensure};
 use edit_film::host::{Build, Options, probe};
@@ -15,10 +16,11 @@ Make videos by directing a coding agent.
   edit probe FILE...           Show size, frame rate, duration and sound
 
 Inside a project:
-  edit play [--port=N]         Open the player. Keep it running in the background
+  edit play [--port=N]         Watch and run this trusted film for live playback
+  edit play --files [--port=N] Serve only completed files in previews/
   edit check                   Build the film and check timing, files and scene edges
   edit stills [--at=0,24]      Save frames as PNG files to look at
-  edit preview [--range=A:B]   Publish a half-size video to the player
+  edit preview [--range=A:B]   Publish a verified half-size video
   edit export                  Render the full-size video into output/
 
 stills, preview and export accept --scene=ID or --range=START:END. The end is exclusive.
@@ -51,16 +53,26 @@ fn main() -> Result<ExitCode> {
             println!("{value:#}");
         }
         "play" => {
-            let port = match args.as_slice() {
-                [] => None,
-                [flag] => Some(
-                    flag.strip_prefix("--port=")
-                        .and_then(|n| n.parse().ok())
-                        .with_context(|| format!("Invalid argument {flag}"))?,
-                ),
-                _ => bail!("Expected at most one argument"),
-            };
-            edit_server::play(project()?, port)?;
+            let mut files = false;
+            let mut port = None;
+            for flag in args {
+                if flag == "--files" && !files {
+                    files = true;
+                } else if let Some(value) = flag.strip_prefix("--port=")
+                    && port.is_none()
+                {
+                    port = Some(
+                        value
+                            .parse()
+                            .with_context(|| format!("Invalid argument {flag}"))?,
+                    );
+                } else {
+                    bail!("Invalid argument {flag}");
+                }
+            }
+            let root = project()?;
+            env::set_current_dir(&root)?;
+            edit_server::play(root, port, (!files).then_some(live::watch))?;
         }
         "check" | "stills" | "preview" | "export" => {
             let options = Options::parse(&mode, args)?;

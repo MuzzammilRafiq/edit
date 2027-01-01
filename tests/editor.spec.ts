@@ -19,7 +19,7 @@ let url: string
 test.beforeAll(async () => {
   execFileSync(resolve('build/cargo/debug/edit'), ['init', workspace])
   mkdirSync(previews, { recursive: true })
-  server = spawn(resolve('build/cargo/debug/edit'), ['play', '--port=0'], {
+  server = spawn(resolve('build/cargo/debug/edit'), ['play', '--files', '--port=0'], {
     cwd: workspace,
   })
   url = await new Promise<string>((resolve, reject) => {

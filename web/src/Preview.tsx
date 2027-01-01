@@ -24,16 +24,6 @@ export function Preview({ name }: { name: string }) {
     else video.pause()
   }
 
-  useEffect(() => {
-    function shortcut(event: KeyboardEvent) {
-      if (event.code !== 'Space' || event.target instanceof HTMLButtonElement) return
-      event.preventDefault()
-      if (!event.repeat) toggle()
-    }
-    window.addEventListener('keydown', shortcut)
-    return () => window.removeEventListener('keydown', shortcut)
-  }, [])
-
   // Keep the previous player mounted until the replacement decodes a picture.
   function ready(video: HTMLVideoElement, file: string) {
     if (file !== name || file === active) return
@@ -66,7 +56,31 @@ export function Preview({ name }: { name: string }) {
         onError={() => setFailed(file)} />)}
       {!active && <span>{failed === name ? 'Preview unavailable' : 'Loading preview…'}</span>}
     </div>
-    {active && <div className="transport">
+    {active && <Transport playing={playing} position={position} duration={duration} toggle={toggle}
+      seek={seconds => {
+        if (player.current) player.current.currentTime = seconds
+        setPosition(seconds)
+      }}/>}
+    {failed === name && <p role="alert">
+      {active && active !== name ? 'The new render could not play. Showing the previous preview.' : 'This render could not play.'}
+    </p>}
+  </>
+}
+
+export function Transport({ playing, position, duration, toggle, seek }: {
+  playing: boolean, position: number, duration: number, toggle: () => void, seek: (time: number) => void
+}) {
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if (event.code !== 'Space' || event.target instanceof HTMLButtonElement) return
+      event.preventDefault()
+      if (!event.repeat) toggle()
+    }
+    window.addEventListener('keydown', shortcut)
+    return () => window.removeEventListener('keydown', shortcut)
+  }, [toggle])
+
+  return <div className="transport">
       <button aria-label={playing ? 'Pause' : 'Play'} title="Space" onClick={toggle}>
         {playing ? <Pause size={17} fill="currentColor"/> : <Play size={17} fill="currentColor"/>}
       </button>
@@ -74,15 +88,7 @@ export function Preview({ name }: { name: string }) {
       <input aria-label="Playback position" type="range" min={0} max={duration} step="any"
         value={position} aria-valuetext={time(position)}
         style={{backgroundSize: (100 * position / duration) + '% 3px, 100% 3px'}}
-        onChange={event => {
-          const seconds = event.target.valueAsNumber
-          if (player.current) player.current.currentTime = seconds
-          setPosition(seconds)
-        }}/>
+        onChange={event => seek(event.target.valueAsNumber)}/>
       <time>{time(duration)}</time>
-    </div>}
-    {failed === name && <p role="alert">
-      {active && active !== name ? 'The new render could not play. Showing the previous preview.' : 'This render could not play.'}
-    </p>}
-  </>
+    </div>
 }

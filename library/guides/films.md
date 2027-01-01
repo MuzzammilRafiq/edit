@@ -104,6 +104,8 @@ For randomness, start from a fixed seed inside the function so every render matc
 
 ## Commands
 
+In a trusted project, leave `edit play` running while editing. The monitor follows saved source and asset changes, preserves the playhead and requests frames as needed. Live playback can reduce resolution or skip frames to keep up with audio. Use `edit play --files` for a verified MP4 or an alternate renderer. Only a full `edit preview` satisfies the export check.
+
 ```sh
 edit check
 edit stills --at=0,47,48
@@ -118,4 +120,4 @@ If a command fails, `.edit/report.json` names the step, file, line, scene and fr
 
 ## Using another renderer
 
-Write the finished video to a hidden file in `previews/`, such as `.draft.mp4`. Check its length, picture and sound with `ffprobe`, then rename it to a new name such as `review-003.mp4`. Names use letters, numbers, dots, dashes and underscores, and end in `.mp4` or `.webm`. The player shows the newest file.
+Write the finished video to a hidden file in `previews/`, such as `.draft.mp4`. Check its length, picture and sound with `ffprobe`, then rename it to a new name such as `review-003.mp4`. Names use letters, numbers, dots, dashes and underscores, and end in `.mp4` or `.webm`. The `edit play --files` player shows the newest file.
