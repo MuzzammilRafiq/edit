@@ -1,0 +1,33 @@
+{
+  "name": "edit",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k -n api,web \"npm run api\" \"vite web\"",
+    "api": "sh scripts/cargo.sh run --quiet",
+    "build": "tsc -p web && tsc -p engine && vite build web && sh scripts/cargo.sh build --workspace",
+    "test": "sh scripts/cargo.sh test --workspace && npm run build && node --test tests/film.test.ts && playwright test",
+    "start": "vite build web && npm run api",
+    "example": "node engine/cli.ts preview umbra",
+    "example:final": "node engine/cli.ts export umbra",
+    "engine": "sh scripts/cargo.sh build -p edit-engine --target wasm32-unknown-unknown --release",
+    "film": "node engine/cli.ts"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^6.0.1",
+    "lucide-react": "^1.97.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "concurrently": "^10.1.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  }
+}

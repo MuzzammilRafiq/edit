@@ -1,0 +1,54 @@
+:root {
+  color-scheme: dark;
+  --peach: #ff9772;
+  font-family: 'Inter Variable', sans-serif;
+  color: #f5f4f5;
+  background: #101013;
+  -webkit-font-smoothing: antialiased;
+}
+* { box-sizing: border-box }
+body { margin: 0 }
+main { min-height: 100svh; display: grid; place-items: center; padding: 16px }
+section { width: min(calc(100vw - 32px), 1440px, max(340px, (100svh - 142px) * 16 / 9)) }
+header { display: flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 650; letter-spacing: -.05em; margin-bottom: 17px }
+header span { color: #a6a5af; font-size: 13px; font-weight: 450; letter-spacing: -.01em; padding-left: 13px; margin-left: 5px; border-left: 1px solid #3c3b42 }
+.waiting, .screen {
+  background: #060609;
+  border-radius: 14px;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 16px 44px -12px #0005;
+  width: 100%;
+  aspect-ratio: 16/9;
+}
+.waiting {
+  background: #1d2032 url(/dusk.webp) center / cover no-repeat;
+  text-align: center;
+  border: 1px solid #ffffff18;
+  text-shadow: 0 2px 12px #19152080;
+}
+.waiting div { transform: translateY(-80%) }
+.waiting strong { font-size: clamp(20px, 2.3vw, 34px); font-weight: 560; letter-spacing: -.048em }
+.waiting p { font-size: clamp(13px, 1.3vw, 16px); margin: 10px 0 0; color: #ece8ee; letter-spacing: -.015em }
+.screen { position: relative; color: #a9a7b1; font-size: 14px }
+.screen video { position: absolute; width: 100%; height: 100%; object-fit: contain; cursor: pointer }
+.transport { display: flex; align-items: center; gap: 14px; margin-top: 12px; font: 12px ui-monospace, monospace; color: #cbc9d1 }
+button { padding: 8px; display: grid; place-items: center; color: inherit; background: none; border: none; cursor: pointer }
+:focus-visible { outline: 2px solid var(--peach); outline-offset: 3px }
+input {
+  appearance: none;
+  cursor: pointer;
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  margin: 0;
+  background: linear-gradient(var(--peach),var(--peach)) no-repeat left center, linear-gradient(#434349,#434349) no-repeat left center;
+}
+input::-webkit-slider-thumb { appearance: none; width: 11px; height: 11px; background: var(--peach); border-radius: 50% }
+[role=alert] { margin: 12px 0; color: #ffaf94; font-size: 13px; text-align: center }
+@media (max-width: 620px) {
+  .transport { gap: 8px }
+  .waiting { aspect-ratio: 4/3 }
+  .screen[data-portrait=true] { aspect-ratio: auto; height: min(155vw, max(52vw, 100svh - 142px)) }
+}
