@@ -1,6 +1,6 @@
 # Writing a film
 
-A film is a Rust function that returns scenes in order. Each scene sets its own length in frames, so changing one moves everything after it. `edit guide` prints this page.
+A film is a Rust function that returns scenes in order. Each scene sets its own length in frames, so changing one moves the following scenes. Layers use film time and can span cuts. `edit guide` prints this page.
 
 ```rust
 use edit_film::{Clip, Film, Result, Scene};
@@ -40,6 +40,46 @@ clip.sound.fade_out = 0.2;
 clip.muted = false;
 ```
 
+## Overlapping pictures and titles
+
+Use `Film::layer` for a video insert, a drawing that continues across cuts, or both. The following film shows two camera inserts over the main shot. A single title starts before the cut at frame 48 and keeps moving after it.
+
+```rust
+use edit_film::{Clip, Film, Layer, Scene};
+
+fn film() -> Film {
+    let mut left = Clip::new("wide", 0);
+    let mut right = Clip::new("detail", 12);
+    left.muted = true;
+    right.muted = true;
+    right.fit = "cover".into();
+
+    Film::new([1920, 1080], [24, 1])
+        .asset("main", "video", "footage/take1.mp4")
+        .asset("wide", "video", "footage/take2.mp4")
+        .asset("detail", "video", "footage/take3.mp4")
+        .asset("Inter", "font", "fonts/inter.woff2")
+        .scene(Scene::new("open", 48).clip(Clip::new("main", 0)))
+        .scene(Scene::new("answer", 96).clip(Clip::new("main", 192)))
+        .layer(Layer::new("left", 0, 120).clip(left).rect([48, 48, 480, 270]))
+        .layer(Layer::new("right", 24, 96).clip(right).rect([1392, 48, 480, 270]))
+        .layer(Layer::new("title", 36, 72).draw(|f| {
+            f.ctx.set_font_face(f.font("Inter")?);
+            f.ctx.set_font_size(72.);
+            f.ctx.set_source_rgba(1., 1., 1., f.ease(0., 0.25));
+            f.ctx.move_to(80. + 30. * f.seconds, 960.);
+            f.ctx.show_text("Three views")?;
+            Ok(())
+        }))
+}
+```
+
+- `Layer::new(id, start, frames)` uses film frames. The title above occupies frames 36 through 107. A layer must fit inside the film and have a unique ID. Changing a base cut leaves the layer start fixed.
+- The base scene draws first. Layers draw in declaration order, with the last on top. Each draws its clip before its callback. `.opacity(0.5)` blends the entire layer at half strength. Clip audio mixes independently unless muted.
+- `.rect([x, y, width, height])` sets the visible area in film pixels. The default is the whole film. Coordinates in the callback start at the rectangle's top left. `contain` leaves unused space transparent, `cover` crops and `fill` stretches.
+- In a layer, `f.frame`, `f.seconds` and `f.ease` start at the layer's first frame. At the cut above the title is already 12 frames old. `f.global_frame` remains 48. A range render keeps both clocks.
+- Use a layer clip for a fixed insert so Edit can scale it during decoding. Use `f.video` inside a drawing when you need the original pixels or a custom sampling function.
+
 ## Sound
 
 Clips play their own sound unless muted. Add `.soundtrack("music")` for one file under the whole film, or place a layer at an exact frame:
@@ -75,11 +115,11 @@ pub fn draw(f: &Frame) -> Result<()> {
 
 | On `f` | Meaning |
 |---|---|
-| `width`, `height` | Film size |
-| `frame`, `seconds`, `frames` | Position in this scene, and its length in frames |
+| `width`, `height` | Film size or layer rectangle size |
+| `frame`, `seconds`, `frames` | Position in this scene or layer, and its length in frames |
 | `global_frame`, `global_seconds`, `total_frames` | The same for the whole film |
-| `clip_seconds` | Position in the scene's recording, if it has a clip |
-| `ease(start, duration)` | Smooth 0 to 1, in scene seconds |
+| `clip_seconds` | Position in the current clip, if present |
+| `ease(start, duration)` | Smooth 0 to 1, in local seconds |
 | `global_ease(start, duration)` | The same in film seconds |
 | `font(id)`, `image(id)` | A declared asset |
 | `video(id, seconds)` | The picture at that second of a recording |
@@ -114,7 +154,7 @@ edit preview
 edit export --require-previewed
 ```
 
-`check` draws the first and last frame of every scene. `stills` without options saves the start, middle and end of each scene to `.edit/stills/`. The end of a range is not included. `--require-previewed` refuses to export if the film changed since its last full preview. It cannot tell whether anyone watched it.
+`check` draws both sides of cuts and visible layer boundaries. `stills` without options saves the start, middle and end of each scene and layer to `.edit/stills/`. The end of a range is not included. `--require-previewed` refuses to export if the film changed since its last full preview. It cannot tell whether anyone watched it.
 
 If a command fails, `.edit/report.json` names the step, file, line, scene and frame where known.
 

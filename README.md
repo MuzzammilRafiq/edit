@@ -3,7 +3,7 @@
 Video editing is programming. In Edit, each film is a small Rust program. You describe the edit to your coding agent, and the agent writes the code. Edit compiles the film, draws the frames, mixes the sound, checks the result and shows a preview in a simple browser player. You watch it, reply in the same chat and ask for the final export when you are happy.
 
 1. **Direct.** Tell your agent what you want, with or without footage.
-2. **Write.** The agent edits `src/main.rs`. Scenes play in order, and each one sets its length in frames and has a clip, a drawing function or both.
+2. **Write.** The agent edits `src/main.rs`. Scenes play in order, and each one sets its length in frames and has a clip, a drawing function or both. [Layers](library/guides/films.md#overlapping-pictures-and-titles) place additional videos or titles over any range of frames.
 3. **Preview.** Leave `edit play` running. Changes recompile automatically and the player requests frames at the playhead.
 4. **Deliver.** Review a verified draft, then export at full resolution from the same code and original media.
 
@@ -46,7 +46,7 @@ Each folder is a standalone Cargo project. [AGENTS.md](template/AGENTS.md) and t
 |---|---|
 | `edit guide` | Read the [film guide](library/guides/films.md) |
 | `edit probe FILE` | Inspect media |
-| `edit check` | Compile and draw scene boundaries |
+| `edit check` | Compile and draw scene and layer boundaries |
 | `edit stills --at=0,24` | Save full-size PNGs in `.edit/stills/` |
 | `edit preview` | Publish a verified draft in `previews/` |
 | `edit play` | Watch the film and stream live frames and sound on loopback |

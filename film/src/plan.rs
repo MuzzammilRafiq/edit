@@ -24,7 +24,7 @@ pub struct Sound {
     pub fade_out: f64,
 }
 
-/// Footage for one scene. `from` is the first source frame, counted at the film
+/// Footage for one scene or layer. `from` is the first source frame, counted at the film
 /// rate, for both the picture and its sound.
 #[derive(Serialize)]
 pub struct Clip {
@@ -48,6 +48,67 @@ pub struct Scene {
     pub end: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip: Option<Clip>,
+}
+
+/// A clip, drawing, or both, timed independently of the base cuts.
+#[derive(Serialize)]
+pub struct Layer {
+    #[serde(flatten)]
+    pub scene: Scene,
+    /// Position and size in film pixels. Defaults to the entire picture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rect: Option<[u32; 4]>,
+    pub opacity: f64,
+}
+
+impl Layer {
+    pub fn new(id: &str, at: u64, frames: u64) -> Self {
+        Self {
+            scene: Scene {
+                start: at,
+                ..Scene::new(id, frames)
+            },
+            rect: None,
+            opacity: 1.,
+        }
+    }
+
+    pub fn clip(mut self, clip: Clip) -> Self {
+        self.scene.clip = Some(clip);
+        self
+    }
+
+    pub fn draw(mut self, draw: fn(&crate::Frame) -> Result<()>) -> Self {
+        self.scene.draw = Some(draw);
+        self
+    }
+
+    pub fn rect(mut self, rect: [u32; 4]) -> Self {
+        self.rect = Some(rect);
+        self
+    }
+
+    pub fn opacity(mut self, opacity: f64) -> Self {
+        self.opacity = opacity;
+        self
+    }
+
+    pub(crate) fn visible_clip(&self) -> Option<&Clip> {
+        self.scene
+            .clip
+            .as_ref()
+            .filter(|c| c.visible && self.opacity > 0.)
+    }
+}
+
+/// One interval with a constant base scene and stack of visible layers.
+/// Indices retain declaration order even when layers start out of order.
+pub(crate) struct Span {
+    pub start: u64,
+    pub end: u64,
+    pub scene: usize,
+    pub layers: Vec<usize>,
+    pub video_layers: usize,
 }
 
 /// An extra audio layer placed at a film frame.
@@ -74,6 +135,10 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub audio: Vec<Track>,
     pub scenes: Vec<Scene>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Layer>,
+    #[serde(skip)]
+    pub(crate) spans: Vec<Span>,
     pub frames: u64,
 }
 
@@ -116,18 +181,7 @@ impl Plan {
             Ok(())
         };
         ensure!(!self.scenes.is_empty(), "Expected at least one scene");
-        let mut ids = BTreeSet::new();
         for s in &mut self.scenes {
-            ensure!(
-                identifier(&s.id) && ids.insert(&s.id) && s.frames > 0,
-                "Invalid or duplicate scene {}",
-                s.id
-            );
-            ensure!(
-                s.draw.is_some() || s.clip.as_ref().is_some_and(|c| c.visible),
-                "Scene {} needs a visible clip or draw function",
-                s.id
-            );
             s.start = self.frames;
             self.frames = self
                 .frames
@@ -138,6 +192,41 @@ impl Plan {
                 "Movie exceeds frame clock"
             );
             s.end = self.frames;
+        }
+        let [width, height] = self.size;
+        for layer in &mut self.layers {
+            let s = &mut layer.scene;
+            ensure!(
+                s.start < self.frames && s.frames <= self.frames - s.start,
+                "Layer {} extends outside the film",
+                s.id
+            );
+            s.end = s.start + s.frames;
+            ensure!(
+                (0.0..=1.0).contains(&layer.opacity),
+                "Invalid opacity in {}",
+                s.id
+            );
+            if let Some([x, y, w, h]) = layer.rect {
+                ensure!(
+                    w > 0 && h > 0 && x < width && y < height && w <= width - x && h <= height - y,
+                    "Invalid layer rectangle in {}",
+                    s.id
+                );
+            }
+        }
+        let mut ids = BTreeSet::new();
+        for s in self.all_scenes() {
+            ensure!(
+                identifier(&s.id) && ids.insert(&s.id) && s.frames > 0,
+                "Invalid or duplicate scene {}",
+                s.id
+            );
+            ensure!(
+                s.draw.is_some() || s.clip.as_ref().is_some_and(|c| c.visible),
+                "Scene {} needs a visible clip or draw function",
+                s.id
+            );
             if let Some(c) = &s.clip {
                 validate(&c.asset, c.from, &c.sound)?;
                 ensure!(
@@ -149,7 +238,7 @@ impl Plan {
                 );
             }
         }
-        for t in &mut self.audio {
+        for t in &self.audio {
             validate(&t.asset, t.from, &t.sound)?;
             ensure!(t.at < self.frames, "Audio starts beyond film");
             ensure!(
@@ -157,7 +246,63 @@ impl Plan {
                 "Invalid audio duration"
             );
         }
+        self.spans = self.schedule();
         Ok(self)
+    }
+
+    pub(crate) fn all_scenes(&self) -> impl Iterator<Item = &Scene> {
+        self.scenes
+            .iter()
+            .chain(self.layers.iter().map(|l| &l.scene))
+    }
+
+    // Split only at edits, never allocate a table per frame. A seek uses the same
+    // schedule as a linear render, with no mutable playhead or scan of past layers.
+    fn schedule(&self) -> Vec<Span> {
+        let mut changes = BTreeMap::<u64, Vec<(usize, bool)>>::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            if layer.opacity > 0. {
+                changes
+                    .entry(layer.scene.start)
+                    .or_default()
+                    .push((i, true));
+                changes.entry(layer.scene.end).or_default().push((i, false));
+            }
+        }
+        let mut changes = changes.into_iter().peekable();
+        let mut active = BTreeSet::new();
+        let mut spans = Vec::with_capacity(self.scenes.len());
+        for (scene, base) in self.scenes.iter().enumerate() {
+            let mut start = base.start;
+            while start < base.end {
+                if changes.peek().is_some_and(|(at, _)| *at == start) {
+                    for (i, add) in changes.next().unwrap().1 {
+                        if add {
+                            active.insert(i);
+                        } else {
+                            active.remove(&i);
+                        }
+                    }
+                }
+                let end = changes.peek().map_or(base.end, |(at, _)| base.end.min(*at));
+                spans.push(Span {
+                    start,
+                    end,
+                    scene,
+                    layers: active.iter().copied().collect(),
+                    video_layers: active
+                        .iter()
+                        .filter(|&&i| self.layers[i].visible_clip().is_some())
+                        .count(),
+                });
+                start = end;
+            }
+        }
+        spans
+    }
+
+    pub(crate) fn span(&self, frame: u64) -> &Span {
+        &self.spans[self.spans.partition_point(|s| s.end <= frame)]
     }
 
     pub fn range(&self, flag: &str) -> Result<[u64; 2]> {
@@ -194,7 +339,7 @@ impl Plan {
                 frames.extend([a, (a + b) / 2, b - 1]);
             };
             if flag.is_empty() {
-                for s in &self.scenes {
+                for s in self.all_scenes() {
                     pick(s.start, s.end)
                 }
             } else {
@@ -214,6 +359,8 @@ impl Plan {
             rate,
             assets: BTreeMap::new(),
             scenes: vec![],
+            layers: vec![],
+            spans: vec![],
             audio: vec![],
             soundtrack: None,
             frames: 0,
@@ -235,6 +382,10 @@ impl Plan {
     }
     pub fn audio(mut self, track: Track) -> Self {
         self.audio.push(track);
+        self
+    }
+    pub fn layer(mut self, layer: Layer) -> Self {
+        self.layers.push(layer);
         self
     }
     pub fn scene(mut self, scene: Scene) -> Self {
@@ -324,6 +475,55 @@ mod tests {
             "--unknown",
         ] {
             assert!(film.range(flag).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn layers_are_timed_independently_and_keep_painter_order() {
+        let film = short(12)
+            .layer(Layer::new("camera", 10, 11).clip(Clip::new("v", 22)))
+            .layer(Layer::new("title", 4, 10).draw(|_| Ok(())))
+            .layer(
+                Layer::new("hidden", 0, 60)
+                    .draw(|_| unreachable!())
+                    .opacity(0.),
+            )
+            .layer(Layer::new("last", 59, 1).draw(|_| Ok(())))
+            .compile("layers")
+            .unwrap();
+        assert_eq!(film.frames, 60);
+        assert!(film.span(0).layers.is_empty());
+        assert_eq!(film.span(4).layers, [1]);
+        assert_eq!(film.span(10).layers, [0, 1]);
+        assert_eq!(film.span(11).scene, 0);
+        assert_eq!(film.span(12).scene, 1);
+        assert_eq!(film.span(12).layers, [0, 1]);
+        assert_eq!(film.span(14).layers, [0]);
+        assert_eq!(film.span(20).video_layers, 1);
+        assert_eq!(film.span(21).video_layers, 0);
+        assert_eq!(film.span(59).layers, [3]);
+        assert_eq!(film.range("--scene=interview").unwrap(), [12, 60]);
+        assert!(film.stills("").unwrap().contains(&13));
+        assert!(serde_json::to_value(&film).unwrap().get("spans").is_none());
+    }
+
+    #[test]
+    fn layer_validation_includes_bounds_and_clip_settings() {
+        let layer = || Layer::new("pip", 1, 59).clip(Clip::new("v", 0));
+        for bad in [
+            Layer::new("empty", 0, 1),
+            Layer::new("intro", 1, 1).draw(|_| Ok(())),
+            Layer::new("late", u64::MAX, 3).draw(|_| Ok(())),
+            Layer::new("long", 1, u64::MAX).draw(|_| Ok(())),
+            Layer::new("zero", 0, 0).draw(|_| Ok(())),
+            layer().opacity(f64::NAN),
+            layer().opacity(1.1),
+            layer().rect([640, 0, 1, 1]),
+            layer().rect([0, 0, 0, 1]),
+            layer().rect([1, 0, u32::MAX, 1]),
+            layer().clip(Clip::new("bgm", 0)),
+        ] {
+            assert!(short(12).layer(bad).compile("film").is_err());
         }
     }
 

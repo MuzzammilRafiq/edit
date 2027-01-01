@@ -18,7 +18,7 @@ use anyhow::{Context, ensure};
 pub use cairo;
 pub use edit_engine::motion;
 use options::Options;
-pub use plan::{Clip, Plan as Film, Scene, Sound, Track};
+pub use plan::{Clip, Layer, Plan as Film, Scene, Sound, Track};
 use serde_json::json;
 pub use stage::Frame;
 use stage::DecodedImages;
@@ -64,15 +64,18 @@ fn check_boundaries(
     full: bool,
 ) -> Result<()> {
     let mut targets: Vec<(String, u64)> = Vec::new();
-    for s in &plan.scenes {
-        targets.push((s.id.clone(), s.start));
-        if s.frames > 1 {
-            targets.push((s.id.clone(), s.end - 1));
+    for span in &plan.spans {
+        let id = &plan.scenes[span.scene].id;
+        targets.push((id.clone(), span.start));
+        if span.end > span.start + 1 {
+            targets.push((id.clone(), span.end - 1));
         }
     }
     let cpus = thread::available_parallelism().map_or(4, |p| p.get());
-    let has_video = plan.scenes.iter().any(|s| s.clip.is_some());
-    let workers = if has_video {
+    let has_video = plan.all_scenes().any(|s| s.clip.is_some());
+    let workers = if plan.spans.iter().any(|s| s.video_layers > 0) {
+        1
+    } else if has_video {
         cpus.min(targets.len()).min(4)
     } else {
         cpus.min(targets.len()).min(8)

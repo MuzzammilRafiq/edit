@@ -105,6 +105,42 @@ test('live playback, seeks, audio, proxies, hot reload and recovery without publ
       .toBe(1)
     const source = join(project, 'src/main.rs')
     const film = readFileSync(source, 'utf8')
+    // Keep the old recording as an inset only. A title follows the layer clock
+    // across the cut even when we scrub backwards through the cached pictures.
+    writeFileSync(source, `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
+fn base(f: &Frame) -> Result<()> {
+    f.ctx.set_source_rgb(0.,0.,1.);
+    f.ctx.paint()?;
+    Ok(())
+}
+fn film() -> Film {
+    Film::new([1280,720],[24,1])
+        .asset("take","video","footage/take1.mp4")
+        .scene(Scene::new("first",48).draw(base))
+        .scene(Scene::new("second",48).draw(base))
+        .layer(Layer::new("camera",24,48).clip(Clip::new("take",0)).rect([0,0,640,360]))
+        .layer(Layer::new("title",12,72).draw(|f| {
+            f.ctx.set_source_rgb(0.,1.,0.);
+            f.ctx.rectangle(16.*f.frame as f64,400.,80.,100.);
+            f.ctx.fill()?;
+            Ok(())
+        }))
+}`)
+    const sample = (x: number, y: number) => canvas.evaluate((node, [x, y]) => {
+      const copy = document.createElement('canvas').getContext('2d')!
+      copy.drawImage(node, x, y, 1, 1, 0, 0, 1, 1)
+      return Array.from(copy.getImageData(0, 0, 1, 1).data)
+    }, [x, y])
+    await expect.poll(async () => (await sample(20, 20))[0]).toBeGreaterThan(230)
+    await expect.poll(async () => (await sample(295, 220))[1]).toBeGreaterThan(230)
+    await slider.fill('3')
+    await expect(canvas).toHaveAttribute('data-frame', '72')
+    expect((await sample(20, 20))[2]).toBeGreaterThan(230)
+    await slider.fill('1')
+    await expect(canvas).toHaveAttribute('data-frame', '24')
+    expect((await sample(20, 20))[0]).toBeGreaterThan(230)
+    expect((await sample(110, 220))[1]).toBeGreaterThan(230)
     writeFileSync(source, 'this is not valid rust')
     await expect(alert).toBeVisible({ timeout: 15_000 })
     await slider.fill('1.5')

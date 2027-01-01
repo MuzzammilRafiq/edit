@@ -253,9 +253,12 @@ fn serve(build: &mut Build, name: &str, film: fn() -> Film, socket: &mut UnixStr
     let active_gen = Arc::new(AtomicU64::new(0));
 
     // Spawn parallel background lookahead workers AFTER sending startup metadata (0ms startup cost).
-    let has_video = plan.scenes.iter().any(|s| s.clip.is_some());
+    let has_video = plan.all_scenes().any(|s| s.clip.is_some());
     let cpus = thread::available_parallelism().map_or(4, |p| p.get());
-    let prefetch_workers = if has_video {
+    let prefetch_workers = if plan.spans.iter().any(|s| s.video_layers > 0) {
+        // One ordered lookahead stream avoids decoding each camera once per worker.
+        1
+    } else if has_video {
         (cpus / 2).clamp(2, 4)
     } else {
         cpus.saturating_sub(1).clamp(2, 6)

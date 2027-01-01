@@ -690,3 +690,140 @@ pub fn film()->Film {
   const short = run('preview', '--range=12:13').trim().split('\n').at(-1)!
   assert.ok(existsSync(short))
 })
+
+test('three simultaneous videos and one title keep their own clocks over five cuts', (t) => {
+  const { root, run } = project(t)
+  run('init', root)
+  const width = 160, height = 96, bytes = width * height * 3
+  // Every source frame has a known colour. Only the green camera has sound.
+  for (const [channel, name] of ['base', 'green', 'blue'].entries()) {
+    const input = Buffer.alloc(bytes * 48)
+    for (let i = 0; i < 48; i++) {
+      const rgb = Buffer.alloc(3)
+      rgb[channel] = [50 + 40 * Math.floor(i / 8), 60 + 4 * i, 240 - 6 * i][channel]
+      input.fill(rgb, i * bytes, (i + 1) * bytes)
+    }
+    const pulse = ['-f', 'lavfi', '-i', "aevalsrc='if(between(t,0.5,0.55),0.4*sin(2*PI*880*t),0)':s=48000:d=2"]
+    execFileSync('ffmpeg', [
+      '-v', 'error', '-f', 'rawvideo', '-pixel_format', 'rgb24', '-video_size', '160x96',
+      '-framerate', '24', '-i', 'pipe:0', ...(channel === 1 ? pulse : []),
+      '-c:v', 'libx264', '-crf', '10', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+      join(root, 'assets', name + '.mp4'),
+    ], { input })
+  }
+  execFileSync('ffmpeg', [
+    '-v', 'error', '-f', 'lavfi', '-i', 'color=blue@0.5:s=160x96:r=24:d=1,format=argb',
+    '-c:v', 'qtrle', join(root, 'assets', 'alpha.mov'),
+  ])
+  const source = `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
+fn film() -> Film {
+    let mut film = Film::new([160,96],[24,1])
+        .asset("base","video","base.mp4")
+        .asset("green","video","green.mp4")
+        .asset("blue","video","blue.mp4")
+        .asset("alpha","video","alpha.mov")
+        .asset("Inter","font","fonts/inter.woff2");
+    for i in 0..5 {
+        film=film.scene(Scene::new(&format!("cut{i}"),8).clip(Clip::new("base",i*8)));
+    }
+    let mut blue=Clip::new("blue",1);
+    blue.speed=0.5;
+    blue.fit="cover".into();
+    film.layer(Layer::new("inset",2,32).clip(Clip::new("green",3)).rect([0,0,80,48]))
+        .layer(Layer::new("blend",6,24).clip(blue).rect([48,0,80,48]).opacity(0.5).draw(|f|{
+            assert_eq!(f.clip_seconds.unwrap(), (1. + f.frame as f64*0.5)/24.);
+            f.ctx.set_source_rgb(1.,1.,1.);
+            f.ctx.rectangle(0.,0.,16.,16.);
+            f.ctx.fill()?;
+            Ok(())
+        }))
+        .layer(Layer::new("transparent",17,1).clip(Clip::new("alpha",0)))
+        .layer(Layer::new("title",1,38).rect([0,64,160,32]).draw(|f|{
+            assert_eq!((f.frame + 1, f.frames, f.total_frames), (f.global_frame, 38, 40));
+            assert_eq!((f.width,f.height), (160.,32.));
+            let c=&f.ctx;
+            c.set_source_rgb(1.,1.,1.);
+            c.rectangle(3.*f.frame as f64,0.,12.,10.);
+            c.fill()?;
+            c.set_font_face(f.font("Inter")?);
+            c.set_font_size(16.);
+            c.move_to(4.,28.);
+            c.show_text("Caption")?;
+            Ok(())
+        }))
+}`
+  const main = join(root, 'src/main.rs')
+  writeFileSync(main, source)
+  const plan = JSON.parse(run('check'))
+  assert.equal(plan.frames, 40)
+  assert.deepEqual(plan.layers.map((l: { start: number, end: number }) => [l.start, l.end]),
+    [[2,34], [6,30], [17,18], [1,39]])
+  const rgb = (file: string) => execFileSync('ffmpeg', [
+    '-v', 'error', '-i', file, '-vf', 'scale=160:96:flags=neighbor',
+    '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-',
+  ], { maxBuffer: 4 << 20 })
+  const verify = (frames: Buffer, start: number, end: number, tolerance: number) => {
+    assert.equal(frames.length, bytes * (end - start))
+    for (let i = start; i < end; i++) {
+      const check = (x: number, y: number, expected: number[]) => {
+        const pos = bytes * (i - start) + (y * width + x) * 3
+        const got = [...frames.subarray(pos, pos + 3)]
+        assert.ok(got.every((n, j) => Math.abs(n - expected[j]) <= tolerance),
+          `frame ${i} at ${x},${y} expected ${expected}, got ${got}`)
+      }
+      const red = 50 + 40 * Math.floor(i / 8)
+      const green = 60 + 4 * (i - 2 + 3)
+      const blue = 240 - 6 * (1 + Math.floor((i - 6) / 2))
+      const base = [red, 0, 0]
+      const left = i >= 2 && i < 34 ? [0, green, 0] : base
+      if (i === 17) {
+        check(144, 24, [red / 2, 0, 127])
+        check(24, 24, [0, green / 2, 127])
+      } else {
+        check(144, 24, base)
+        check(24, 24, left)
+        check(64, 24, i >= 6 && i < 30 ? [0, green / 2, blue / 2] : left)
+        check(56, 8, i >= 6 && i < 30 ? [127, 127 + green / 2, 127] : left)
+      }
+      check(3 * (i - 1) + 6, 68, i >= 1 && i < 39 ? [255, 255, 255] : base)
+    }
+  }
+  const stills = JSON.parse(run('stills', '--at=7,8,17,30'))
+  for (const [i, path] of stills.stills.entries()) {
+    const frame = stills.frames[i]
+    verify(rgb(path), frame, frame + 1, 6)
+  }
+  const excerpt = run('preview', '--range=7:35').trim().split('\n').at(-1)!
+  verify(rgb(excerpt), 7, 35, 22)
+  assert.ok(Math.abs(firstPulseSample(decodeMonoPcm(excerpt), 0, 1000) - 8000) < 200)
+  const exported = run('export').trim().split('\n').at(-1)!
+  verify(rgb(exported), 0, 40, 14)
+  assert.ok(Math.abs(firstPulseSample(decodeMonoPcm(exported), 0, 1000) - 22000) < 200)
+  // An opaque cover should avoid running either hidden callback. Reuse blue at
+  // two different offsets and verify both pictures on the short export path.
+  writeFileSync(main, `use edit_film::*;
+fn main() -> Result<()> { edit_film::main(film) }
+fn film() -> Film {
+    Film::new([160,96],[24,1])
+        .asset("blue","video","blue.mp4")
+        .scene(Scene::new("under",4).draw(|_| unreachable!()))
+        .layer(Layer::new("lower",0,4).draw(|_| unreachable!()))
+        .layer(Layer::new("whole",0,4).clip(Clip::new("blue",0)))
+        .layer(Layer::new("corner",2,2).clip(Clip::new("blue",34)).rect([0,0,80,48]))
+        .layer(Layer::new("invisible",0,4).opacity(0.).draw(|_| unreachable!()))
+}`)
+  const covered = rgb(run('export').trim().split('\n').at(-1)!)
+  assert.equal(covered.length, 4 * bytes)
+  // The first two frames have only the full-frame cover. The inset must
+  // occupy the whole rectangle as soon as it appears on frame two.
+  const corner = (i: number) => covered[i * bytes + (40 * width + 72) * 3 + 2]
+  assert.ok(corner(0) > 220 && corner(1) > 220)
+  assert.ok(corner(2) < 55 && corner(3) < 55)
+  const short = rgb(run('export', '--range=2:4').trim().split('\n').at(-1)!)
+  assert.equal(short.length, 2 * bytes)
+  assert.ok(short[(24 * width + 24) * 3 + 2] < 55)
+  assert.ok(short[(24 * width + 104) * 3 + 2] > 210)
+  writeFileSync(main, source.replace('new("green",3)', 'new("green",20)'))
+  assert.throws(() => run('check'), /inset exceeding video duration/)
+})

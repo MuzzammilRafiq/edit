@@ -1,4 +1,6 @@
 //! Native Cairo stage with in-process libav decoding, surface reuse, and direct NV12/YUV paths.
+mod layers;
+
 use crate::{
     Film,
     libav::{ColorConv, Decoder as LibavDecoder, PixFmt},
@@ -10,13 +12,15 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use cairo::{Antialias, Filter, FontFace, Format, ImageSurface, Operator};
 use std::{
-    cell::RefCell,
-    collections::HashMap,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+
+type CliKey = (Option<usize>, PathBuf, [u32; 2]);
 
 struct CliDecoder {
     process: crate::ffmpeg::Process,
@@ -109,9 +113,11 @@ pub struct Stage<'a> {
     pub height: i32,
     full: bool,
     decode_threads: i32,
+    current_span: Cell<Option<u64>>,
     fonts: HashMap<String, FontFace>,
     images: HashMap<String, ImageSurface>,
-    cli_decoders: RefCell<HashMap<String, Vec<CliDecoder>>>,
+    cli_decoders: RefCell<HashMap<CliKey, Vec<CliDecoder>>>,
+    layer_sources: RefCell<BTreeMap<usize, layers::LayerSource>>,
     libav_decoders: RefCell<HashMap<LibavKey, Vec<LibavSlot>>>,
     scratch: RefCell<Option<(i32, i32, ImageSurface)>>,
     conv: RefCell<Option<ColorConv>>,
@@ -203,10 +209,16 @@ impl<'a> Stage<'a> {
             width,
             height,
             full,
-            decode_threads,
+            decode_threads: if decode_threads == 0 && plan.spans.iter().any(|s| s.video_layers > 0) {
+                2
+            } else {
+                decode_threads
+            },
+            current_span: Cell::new(None),
             fonts: HashMap::new(),
             images: HashMap::new(),
             cli_decoders: RefCell::default(),
+            layer_sources: RefCell::default(),
             libav_decoders: RefCell::default(),
             scratch: RefCell::default(),
             conv: RefCell::default(),
@@ -254,8 +266,10 @@ impl<'a> Stage<'a> {
     }
 
     pub fn clear_decoders(&self) {
+        self.current_span.set(None);
         self.cli_decoders.borrow_mut().clear();
         self.libav_decoders.borrow_mut().clear();
+        self.layer_sources.borrow_mut().clear();
     }
 
     fn video(&self, id: &str, seconds: f64) -> Result<ImageSurface> {
@@ -395,7 +409,10 @@ impl<'a> Stage<'a> {
         }
 
         // Fallback: software CLI ffmpeg (no `-hwaccel auto`, which slowed M3 raw BGRA 3.7x).
-        self.decode_cli(id, file, original, target_size, rate, is_proxy, seconds, index)
+        self.decode_cli(
+            id, file, if is_proxy { target_size } else { original },
+            target_size, rate, is_proxy, seconds, index, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -409,10 +426,11 @@ impl<'a> Stage<'a> {
         proxy: bool,
         seconds: f64,
         index: u64,
+        layer: Option<usize>,
     ) -> Result<ImageSurface> {
         let mut streams = self.cli_decoders.borrow_mut();
         let pool = streams
-            .entry(format!("{}:{w}x{h}:{proxy}", id))
+            .entry((layer, file.to_owned(), [w, h]))
             .or_default();
         let candidate = pool
             .iter()
@@ -432,7 +450,8 @@ impl<'a> Stage<'a> {
             let stream = pool.remove(i);
             pool.push(stream);
         } else {
-            if pool.len() == 2 {
+            let capacity = if layer.is_some() { 1 } else { 2 };
+            if pool.len() == capacity {
                 pool.remove(0);
             }
             let seek = if proxy {
@@ -443,8 +462,16 @@ impl<'a> Stage<'a> {
             let mut cmd = Command::new("ffmpeg");
             let mut filter =
                 format!("fps={n}/{d}:round=near:eof_action=pass,trim=start_pts={index}");
-            if original != [w, h] && !proxy {
-                filter.push_str(&format!(",scale={w}:{h}:flags=fast_bilinear"));
+            if original != [w, h] {
+                let flags = if self.full {
+                    "lanczos+accurate_rnd+full_chroma_int"
+                } else {
+                    "bilinear"
+                };
+                filter.push_str(&format!(",scale={w}:{h}:flags={flags}"));
+            }
+            if layer.is_some() {
+                cmd.args(["-threads", "1", "-filter_threads", "1"]);
             }
             let process = crate::ffmpeg::Process::start(
                 cmd.args([
@@ -483,7 +510,9 @@ impl<'a> Stage<'a> {
         if stream.next > index {
             return Ok(stream.last.as_ref().unwrap().clone());
         }
-        let mut surface = ImageSurface::create(Format::Rgb24, w as i32, h as i32)?;
+        let alpha = layer.is_some() && !self.assets.opaque.contains(id);
+        let format = if alpha { Format::ARgb32 } else { Format::Rgb24 };
+        let mut surface = ImageSurface::create(format, w as i32, h as i32)?;
         {
             let mut data = surface.data().map_err(|e| anyhow::anyhow!("{e}"))?;
             while stream.next <= index {
@@ -502,6 +531,9 @@ impl<'a> Stage<'a> {
                     return Err(error).with_context(|| format!("Missing {id} frame {index}"));
                 }
                 stream.next += 1;
+            }
+            if alpha {
+                layers::premultiply(&mut data);
             }
         }
         stream.last = Some(surface.clone());
@@ -535,6 +567,37 @@ impl<'a> Stage<'a> {
             .is_some_and(|c| c.convert(bgra, stride, dst))
     }
 
+    fn clip_time(&self, scene: &crate::Scene, frame: u64) -> Option<f64> {
+        let [n, d] = self.plan.rate;
+        scene.clip.as_ref().map(|c| {
+            (c.from as f64 + frame as f64 * c.speed) * d as f64 / n as f64
+        })
+    }
+
+    fn frame(
+        &self,
+        ctx: cairo::Context,
+        scene: &crate::Scene,
+        index: u64,
+        size: [u32; 2],
+    ) -> Frame<'_> {
+        let [n, d] = self.plan.rate;
+        let frame = index - scene.start;
+        Frame {
+            ctx,
+            width: size[0] as f64,
+            height: size[1] as f64,
+            frame,
+            global_frame: index,
+            frames: scene.frames,
+            total_frames: self.plan.frames,
+            seconds: frame as f64 * d as f64 / n as f64,
+            global_seconds: index as f64 * d as f64 / n as f64,
+            clip_seconds: self.clip_time(scene, frame),
+            stage: self,
+        }
+    }
+
     fn draw_onto(
         &self,
         surface: &mut ImageSurface,
@@ -542,22 +605,45 @@ impl<'a> Stage<'a> {
         h: i32,
         build: &mut Build,
         index: u64,
+        base_decoded: bool,
     ) -> Result<()> {
-        let scene = &self.plan.scenes[self.plan.scenes.partition_point(|s| s.end <= index)];
+        let span = self.plan.span(index);
+        let scene = &self.plan.scenes[span.scene];
+        self.retain_layers(span);
         build.location = serde_json::json!({"frame":index,"scene":scene.id});
-        let [n, d] = self.plan.rate;
-        let secs = |f: f64| f * d as f64 / n as f64;
-        let frame = index - scene.start;
-        let clip_seconds = scene
-            .clip
-            .as_ref()
-            .map(|c| secs(c.from as f64 + frame as f64 * c.speed));
+        if span.video_layers == 0 {
+            self.draw_base(surface, w, h, scene, index, base_decoded)?;
+            return self.draw_layers(surface, &span.layers, index);
+        }
+        let cover = self.covering_layer(span);
+        let layers = &span.layers[cover.unwrap_or(0)..];
+        let base = || {
+            if cover.is_some() {
+                return Ok(());
+            }
+            self.draw_base(surface, w, h, scene, index, base_decoded)
+        };
+        self.decode_with_base(layers, index, base)?;
+        self.draw_layers(surface, layers, index)
+    }
+
+    fn draw_base(
+        &self,
+        surface: &mut ImageSurface,
+        w: i32,
+        h: i32,
+        scene: &crate::Scene,
+        index: u64,
+        base_decoded: bool,
+    ) -> Result<()> {
+        let clip_seconds = self.clip_time(scene, index - scene.start);
 
         // Direct-into-scratch fast path: when a visible video clip covers the entire canvas
         // (fill or matching aspect ratio), decode & scale via libav directly into `surface`,
         // eliminating a multi-MB ImageSurface allocation and Cairo software rescaling.
-        let mut drew_clip_directly = false;
-        if let Some(c) = &scene.clip
+        let mut drew_clip_directly = base_decoded;
+        if !base_decoded
+            && let Some(c) = &scene.clip
             && c.visible
         {
             let orig = self.assets.dimensions.get(&c.asset).copied();
@@ -591,6 +677,9 @@ impl<'a> Stage<'a> {
             }
         }
 
+        if drew_clip_directly && scene.draw.is_none() {
+            return Ok(());
+        }
         let ctx = cairo::Context::new(&*surface)?;
         if !drew_clip_directly {
             let opaque_full_clip = scene
@@ -610,19 +699,7 @@ impl<'a> Stage<'a> {
         }
         let [width, height] = self.plan.size.map(f64::from);
         ctx.scale(w as f64 / width, h as f64 / height);
-        let f = Frame {
-            ctx,
-            width,
-            height,
-            frame,
-            global_frame: index,
-            frames: scene.frames,
-            total_frames: self.plan.frames,
-            seconds: secs(frame as f64),
-            global_seconds: secs(index as f64),
-            clip_seconds,
-            stage: self,
-        };
+        let f = self.frame(ctx, scene, index, self.plan.size);
         if !drew_clip_directly
             && let Some(c) = &scene.clip
             && c.visible
@@ -632,13 +709,12 @@ impl<'a> Stage<'a> {
         if let Some(draw) = scene.draw {
             draw(&f)?;
         }
-        f.ctx.status()?;
-        Ok(())
+        Ok(f.ctx.status()?)
     }
 
     pub fn paint(&self, build: &mut Build, index: u64) -> Result<ImageSurface> {
         let mut surface = ImageSurface::create(Format::ARgb32, self.width, self.height)?;
-        self.draw_onto(&mut surface, self.width, self.height, build, index)?;
+        self.draw_onto(&mut surface, self.width, self.height, build, index, false)?;
         Ok(surface)
     }
 
@@ -691,41 +767,7 @@ impl<'a> Stage<'a> {
         let needed = (w as usize) * (h as usize) * 3 / 2;
         out.resize(needed, 0);
 
-        let scene = &self.plan.scenes[self.plan.scenes.partition_point(|s| s.end <= index)];
-        build.location = serde_json::json!({"frame":index,"scene":scene.id});
-        let [n, d] = self.plan.rate;
-        let secs = |f: f64| f * d as f64 / n as f64;
-        let frame = index - scene.start;
-        let clip_seconds = scene
-            .clip
-            .as_ref()
-            .map(|c| secs(c.from as f64 + frame as f64 * c.speed));
-
-        if let Some(draw) = scene.draw {
-            let ctx = cairo::Context::new(&*surface)?;
-            if !self.full {
-                ctx.set_antialias(Antialias::Fast);
-                ctx.set_tolerance(0.5);
-            }
-            let [width, height] = self.plan.size.map(f64::from);
-            ctx.scale(w as f64 / width, h as f64 / height);
-            let f = Frame {
-                ctx,
-                width,
-                height,
-                frame,
-                global_frame: index,
-                frames: scene.frames,
-                total_frames: self.plan.frames,
-                seconds: secs(frame as f64),
-                global_seconds: secs(index as f64),
-                clip_seconds,
-                stage: self,
-            };
-            draw(&f)?;
-            f.ctx.status()?;
-        }
-
+        self.draw_onto(surface, w, h, build, index, true)?;
         let stride = surface.stride();
         let ok = {
             let data = surface.data().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -749,43 +791,36 @@ impl<'a> Stage<'a> {
         let needed = (w as usize) * (h as usize) * 3 / 2;
         out.resize(needed, 0);
 
-        let scene = &self.plan.scenes[self.plan.scenes.partition_point(|s| s.end <= index)];
+        let span = self.plan.span(index);
+        let scene = &self.plan.scenes[span.scene];
         build.location = serde_json::json!({"frame":index,"scene":scene.id});
 
         // Fast path: pure video clip with no draw callback and full-canvas coverage.
-        if scene.draw.is_none()
-            && let Some(c) = &scene.clip
-            && c.visible
+        if let Some(scene) = self.direct_scene(span)
+            && scene.draw.is_none()
+            && self.clip_fills_canvas(scene)
         {
-            let orig = self.assets.dimensions.get(&c.asset).copied();
-            let fills_canvas = c.fit == "fill"
-                || orig.is_some_and(|[ow, oh]| {
-                    (ow as u64) * (h as u64) == (oh as u64) * (w as u64)
-                });
-            if fills_canvas {
-                let [n, d] = self.plan.rate;
-                let frame = index - scene.start;
-                let seconds = (c.from as f64 + frame as f64 * c.speed) * d as f64 / n as f64;
-                let (file, _, _, rate, _) = self.resolve_video_source(&c.asset, false)?;
-                let src_idx = (seconds * rate[0] as f64 / rate[1] as f64 + 1e-7).floor() as u64;
-                if self.try_libav_decode(
-                    file,
-                    rate,
-                    [w as u32, h as u32],
-                    fmt,
-                    !self.full,
-                    src_idx,
-                    out,
-                    w,
-                ) {
-                    return Ok(());
-                }
+            let clip = scene.clip.as_ref().unwrap();
+            let seconds = self.clip_time(scene, index - scene.start).unwrap();
+            let (file, _, _, rate, _) = self.resolve_video_source(&clip.asset, false)?;
+            let src_idx = (seconds * rate[0] as f64 / rate[1] as f64 + 1e-7).floor() as u64;
+            if self.try_libav_decode(
+                file,
+                rate,
+                [w as u32, h as u32],
+                fmt,
+                !self.full,
+                src_idx,
+                out,
+                w,
+            ) {
+                return Ok(());
             }
         }
 
         // General Cairo path with reusable scratch surface + NEON libswscale BGRA->YUV.
         let mut surface = self.take_scratch(w, h)?;
-        let res = self.draw_onto(&mut surface, w, h, build, index);
+        let res = self.draw_onto(&mut surface, w, h, build, index, false);
         if let Err(e) = res {
             self.put_scratch(w, h, surface);
             return Err(e);
@@ -819,7 +854,8 @@ impl<'a> Stage<'a> {
             (self.width, self.height)
         };
 
-        let scene = &self.plan.scenes[self.plan.scenes.partition_point(|s| s.end <= index)];
+        let span = self.plan.span(index);
+        let scene = &self.plan.scenes[span.scene];
         build.location = serde_json::json!({"frame":index,"scene":scene.id});
         let [n, d] = self.plan.rate;
         let secs = |f: f64| f * d as f64 / n as f64;
@@ -830,7 +866,11 @@ impl<'a> Stage<'a> {
             .map(|c| secs(c.from as f64 + frame as f64 * c.speed));
 
         // Direct video cut: skip Cairo and send decoded source pixels straight to GPU.
+        if span.layers.is_empty() {
+            self.retain_layers(span);
+        }
         if kind == 0
+            && span.layers.is_empty()
             && scene.draw.is_none()
             && let Some(c) = &scene.clip
             && c.visible
@@ -887,7 +927,7 @@ impl<'a> Stage<'a> {
 
         // General Cairo composition with surface reuse.
         let mut surface = self.take_scratch(w, h)?;
-        let res = self.draw_onto(&mut surface, w, h, build, index);
+        let res = self.draw_onto(&mut surface, w, h, build, index, false);
         if let Err(e) = res {
             self.put_scratch(w, h, surface);
             return Err(e);
@@ -910,7 +950,7 @@ impl<'a> Stage<'a> {
             }
             // Fallback to BGRA if converter failed
             let mut surface = self.take_scratch(w, h)?;
-            self.draw_onto(&mut surface, w, h, build, index)?;
+            self.draw_onto(&mut surface, w, h, build, index, false)?;
             let mut packet = Vec::with_capacity((surface.stride() * h) as usize + 12);
             packet.extend(w.to_le_bytes());
             packet.extend(h.to_le_bytes());

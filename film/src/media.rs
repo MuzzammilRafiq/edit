@@ -157,6 +157,8 @@ pub fn probe(path: &Path) -> Result<Value> {
 pub struct Assets {
     pub files: BTreeMap<String, PathBuf>,
     pub audio: BTreeSet<String>,
+    // Only formats known to have no alpha can hide the pictures underneath.
+    pub opaque: BTreeSet<String>,
     pub dimensions: BTreeMap<String, [u32; 2]>,
     pub rates: BTreeMap<String, [u32; 2]>,
 }
@@ -307,6 +309,12 @@ pub fn load(plan: &Plan, location: &mut Value) -> Result<Assets> {
                 ensure!(assets.audio.contains(id), "Missing audio stream");
             } else {
                 ensure!(info["kind"] == "video", "Missing video stream");
+                let fmt = info["pixelFormat"].as_str().unwrap_or_default();
+                if (fmt.starts_with("yuv") && !fmt.starts_with("yuva"))
+                    || matches!(fmt, "nv12" | "nv21" | "rgb24" | "bgr24" | "gray")
+                {
+                    assets.opaque.insert(id.to_owned());
+                }
                 assets
                     .dimensions
                     .insert(id.to_owned(), serde_json::from_value(info["size"].clone())?);
@@ -316,7 +324,7 @@ pub fn load(plan: &Plan, location: &mut Value) -> Result<Assets> {
                 );
                 let dur = number(&info["duration"]).context("Missing video duration")?;
                 let fps = plan.rate[0] as f64 / plan.rate[1] as f64;
-                for scene in &plan.scenes {
+                for scene in plan.all_scenes() {
                     if let Some(c) = &scene.clip
                         && c.asset == id
                     {

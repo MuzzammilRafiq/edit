@@ -124,7 +124,7 @@ pub fn configure(
         Ok(())
     };
     let mut has_audio = false;
-    for scene in &plan.scenes {
+    for (i, scene) in plan.all_scenes().enumerate() {
         if let Some(c) = &scene.clip
             && !c.muted
             && assets.audio.contains(&c.asset)
@@ -137,7 +137,7 @@ pub fn configure(
                 scene.start,
                 scene.end,
                 c.speed,
-                true,
+                i < plan.scenes.len(), // Only the base cuts are concatenated.
             )?;
         }
     }
@@ -404,7 +404,7 @@ impl LiveMixer {
             Ok(hash)
         }
 
-        for scene in &plan.scenes {
+        for scene in plan.all_scenes() {
             if let Some(c) = &scene.clip
                 && !c.muted
                 && assets.audio.contains(&c.asset)
@@ -585,6 +585,10 @@ impl LiveMixer {
             };
             let avail_frames = src_slice.len().saturating_sub(base_idx) / 2;
             let nframes = count.min(avail_frames);
+            // A camera's audio stream can end before its picture.
+            if nframes == 0 {
+                continue;
+            }
 
             if fade_in_s <= 0.0 && fade_out_s <= 0.0 {
                 let vol = seg.volume;

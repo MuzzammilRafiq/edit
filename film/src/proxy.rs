@@ -108,11 +108,17 @@ pub fn start(plan: &Film, assets: &Assets, max_edge: u32) -> Result<Proxies> {
     let target_edge = max_edge.clamp(64, 960);
     let mut videos = HashMap::new();
     for (id, &[w, h]) in &assets.dimensions {
+        let visible = |c: &crate::Clip| c.visible && c.asset == *id;
         if w.max(h) <= 960
-            || !plan
+            || !(plan
                 .scenes
                 .iter()
-                .any(|s| s.clip.as_ref().is_some_and(|c| c.visible && c.asset == *id))
+                .any(|s| s.clip.as_ref().is_some_and(visible))
+                || (assets.opaque.contains(id)
+                    && plan
+                        .layers
+                        .iter()
+                        .any(|l| l.visible_clip().is_some_and(visible))))
         {
             continue;
         }

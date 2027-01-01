@@ -395,11 +395,18 @@ static int ensure_sws(EditDecoder *d, const AVFrame *f) {
         return 0;
     }
 
+    // Resize inserts once, directly from the source. Avoid point-like sampling
+    // when reducing a detailed moving picture to a small rectangle.
+    int flags = d->sws_flags;
+    if (d->out_fmt == AV_PIX_FMT_BGRA && (d->out_w < in_w || d->out_h < in_h)) {
+        flags = flags == SWS_FAST_BILINEAR ? SWS_AREA
+            : SWS_LANCZOS | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT;
+    }
     d->sws = sws_getCachedContext(
         d->sws,
         in_w, in_h, in_fmt,
         d->out_w, d->out_h, d->out_fmt,
-        d->sws_flags, NULL, NULL, NULL);
+        flags, NULL, NULL, NULL);
     if (!d->sws) return -1;
 
     const int *inv_table = sws_getCoefficients(in_cs);

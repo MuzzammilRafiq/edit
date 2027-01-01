@@ -125,7 +125,7 @@ pub fn movie(
     let [n, d] = plan.rate;
     let [start, end] = range;
     let total_frames = end - start;
-    let has_video = plan.scenes.iter().any(|s| s.clip.is_some());
+    let has_video = plan.all_scenes().any(|s| s.clip.is_some());
 
     // Hybrid encoder choice measured on Apple Silicon:
     // - Half-size previews: libx264 ultrafast (~4x faster than VideoToolbox at 540p).
@@ -186,6 +186,8 @@ pub fn movie(
             "+faststart",
         ]);
     }
+    // Both direct YUV and Cairo output use the same limited-range 601 matrix.
+    cmd.args(["-colorspace", "smpte170m", "-color_range", "tv"]);
     let mut encoder = crate::ffmpeg::Process::start(cmd.arg(&stage.0).stdin(Stdio::piped()))?;
 
     let frame_bytes = (canvas.width as usize) * (canvas.height as usize) * 3 / 2;
@@ -255,29 +257,32 @@ pub fn movie(
                 }
             });
 
-            // Process each scene with the fastest pipeline for its workload:
-            // 1) Pure video (no draw): single sequential multi-threaded libav decoder -> writer (0 seeks, 0 Cairo).
-            // 2) Video + draw overlay: 1 sequential multi-threaded libav decoder -> N parallel Cairo+YUV workers -> writer.
-            // 3) Pure Cairo / custom video: N parallel dynamic work-stealing Cairo+YUV workers -> writer.
-            for scene in &plan.scenes {
+            // A span ends at a cut or layer boundary. Bare cuts can still go
+            // straight to YUV even when a title covers part of the same scene.
+            for span in &plan.spans {
+                let scene = &plan.scenes[span.scene];
                 if abort.load(Ordering::Acquire) {
                     break;
                 }
-                let s_start = scene.start.max(start);
-                let s_end = scene.end.min(end);
+                let s_start = span.start.max(start);
+                let s_end = span.end.min(end);
                 if s_start >= s_end {
                     continue;
                 }
                 let s_frames = s_end - s_start;
                 let direct_video = canvas.clip_fills_canvas(scene);
 
-                // Case 1: Pure video scene with direct full-canvas coverage.
-                if direct_video && scene.draw.is_none()
-                    && let Some((mut dec, rate)) = canvas.open_scene_decoder(scene, pix_fmt, 0)
-                {
-                    let c = scene.clip.as_ref().unwrap();
-                    let w = canvas.width;
-                    let window_limit = 16u64;
+                let composite = scene.draw.is_some() || !span.layers.is_empty();
+                canvas.retain_layers(span);
+                // Keep one ordered cursor per active movie. Dispatching consecutive
+                // frames to different workers would decode every GOP repeatedly.
+                let mut direct = if direct_video && !composite {
+                    canvas.open_scene_decoder(scene, pix_fmt, 0)
+                } else {
+                    None
+                };
+                if direct.is_some() || span.video_layers > 0 {
+                    let window_limit = ((64 << 20) / frame_bytes).clamp(2, 16) as u64;
                     let mut failed = false;
                     for idx in s_start..s_end {
                         if abort.load(Ordering::Acquire) {
@@ -298,18 +303,20 @@ pub fn movie(
                             .try_recv()
                             .unwrap_or_else(|_| vec![0u8; frame_bytes]);
                         buf.resize(frame_bytes, 0);
-                        let local = idx - scene.start;
-                        let seconds = (c.from as f64 + local as f64 * c.speed) * d as f64 / n as f64;
-                        let src_idx = (seconds * rate[0] as f64 / rate[1] as f64 + 1e-7).floor() as u64;
-                        if dec.read_into(src_idx, &mut buf, w) {
+                        let ready = direct.as_mut().is_some_and(|(dec, rate)| {
+                            let c = scene.clip.as_ref().unwrap();
+                            let local = idx - scene.start;
+                            let seconds = (c.from as f64 + local as f64 * c.speed) * d as f64 / n as f64;
+                            let src_idx = (seconds * rate[0] as f64 / rate[1] as f64 + 1e-7).floor() as u64;
+                            dec.read_into(src_idx, &mut buf, canvas.width)
+                        });
+                        if ready {
                             if frame_tx.send((idx, buf)).is_err() {
                                 break;
                             }
                         } else {
-                            // Fall back to general Stage path for this frame
-                            let mut local_build = Build::resume(json!({})).unwrap();
                             match crate::guard(|| {
-                                canvas.render_yuv_into(&mut local_build, idx, pix_fmt, &mut buf)
+                                canvas.render_yuv_into(build, idx, pix_fmt, &mut buf)
                             }) {
                                 Ok(()) => {
                                     if frame_tx.send((idx, buf)).is_err() {
@@ -331,7 +338,7 @@ pub fn movie(
                 }
 
                 // Case 2: Video clip + Cairo draw overlay (pipeline sequential decode -> parallel Cairo+YUV).
-                if direct_video && scene.draw.is_some() && s_frames >= 4
+                if direct_video && composite && s_frames >= 4
                     && let Some((mut dec, rate)) = canvas.open_scene_decoder(scene, PixFmt::Bgra, 0)
                 {
                     let c = scene.clip.as_ref().unwrap();
@@ -354,7 +361,7 @@ pub fn movie(
                             let err_fn = &record_err;
                             let scene_id = scene.id.clone();
                             handles.push(sc.spawn(move || {
-                                let st = match Stage::new_with_images(plan, assets, decoded, delivery, 0) {
+                                let st = match Stage::new_with_images(plan, assets, decoded, delivery, 1) {
                                     Ok(st) => st,
                                     Err(e) => {
                                         err_fn(s_start, scene_id, e);
